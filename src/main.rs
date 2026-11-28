@@ -31,6 +31,15 @@ struct Cli {
 enum Command {
     /// Run the server: the page, the API, and the GitHub sync
     Serve,
+    /// Run as a Fleetlayer plugin: the server, plus the shared tool's socket, lease-kept entries, CI events,
+    /// announcements as events and turn messages (the node starts this; see the README)
+    Plugin,
+    /// The MCP server a Fleetlayer node shares with agents, one process per connection (the node starts this)
+    Tool {
+        /// The caller the control plane recorded: `{caller}` in node.yaml
+        #[arg(long)]
+        caller: String,
+    },
     /// Check the settings file and list every problem
     Check,
     /// Run beside another deploy queue server and report where this version would show a different phase or CI
@@ -101,11 +110,35 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        Command::Serve => serve(config).await,
+        Command::Serve => {
+            init_logs();
+            start(config.install()).await?;
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+        Command::Plugin => {
+            init_logs();
+            let config = config.install();
+            let (state, addr, github) = start(config.clone()).await?;
+            let socket = config.fleetlayer.socket.clone();
+            let socket_state = state.clone();
+            tokio::spawn(async move {
+                if let Err(e) = deploy_queue::fleet::serve_socket(socket_state, &socket).await {
+                    tracing::error!(error = %e, socket = %socket.display(), "the shared tool's socket failed");
+                    std::process::exit(1);
+                }
+            });
+            let plugin = deploy_queue::fleet::Plugin::new(state, config, github, format!("http://{addr}"));
+            fleetlayer_plugin::serve_stdio(std::sync::Arc::new(plugin)).await;
+            // The node closed stdin: it's stopping the plugin
+            Ok(())
+        }
+        Command::Tool { caller } => {
+            deploy_queue::tool::run(config.fleetlayer.socket.clone(), caller).await;
+            Ok(())
+        }
         Command::Compare { with } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-                .init();
+            init_logs();
             let config = config.install();
             let github = config
                 .github
@@ -124,11 +157,19 @@ fn open(config: &Config) -> Result<Connection, Box<dyn std::error::Error>> {
     Ok(conn)
 }
 
-async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+/// Logs go to stderr: a plugin's stdout is its JSON-RPC to the node.
+fn init_logs() {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_writer(std::io::stderr)
         .init();
-    let config = config.install();
+}
+
+/// Opens the database and starts the page and API, the reaper and the GitHub sync. Returns the address it listens
+/// on (the settings' `server.listen`, whose port may be 0).
+async fn start(
+    config: std::sync::Arc<Config>,
+) -> Result<(AppState, std::net::SocketAddr, Option<GitHub>), Box<dyn std::error::Error>> {
     let slack = config.slack.as_ref().map(|s| Slack::new(s.token.clone(), s.channel.clone()));
     // Without a token, phases change only when agents take the environment and report
     let github = config.github.as_ref().and_then(|g| g.token.clone().map(|token| GitHub::new(token, g.repo.clone())));
@@ -157,6 +198,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let github_for_plugin = github.clone();
     if let Some(github) = github {
         let poller = state.clone();
         let every = config.timing.poll_secs;
@@ -189,6 +231,13 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let listener = tokio::net::TcpListener::bind(&config.server.listen).await?;
-    axum::serve(listener, router(state)).await?;
-    Ok(())
+    let addr = listener.local_addr()?;
+    let app = router(state.clone());
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!(error = %e, "the server stopped");
+            std::process::exit(1);
+        }
+    });
+    Ok((state, addr, github_for_plugin))
 }

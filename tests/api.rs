@@ -1055,3 +1055,54 @@ async fn with_tokens_a_signed_in_person_comes_from_the_proxy_header() {
     let (status, _) = post_with(&state, "/api/unpause", json!({"actor": "Sam"}), &[("remote-user", " ")]).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+fn join_args(pr: i64) -> Value {
+    json!({
+        "pr_number": pr,
+        "pr_url": format!("https://github.com/example-org/web-app/pull/{pr}"),
+        "pr_title": format!("Branch {pr}"),
+        "branch": format!("alex/branch-{pr}"),
+        "sha": "0123456789abcdef",
+        "summary": "What it does",
+    })
+}
+
+#[tokio::test]
+async fn through_the_shared_tool_only_the_session_that_joined_acts_for_its_entry() {
+    use deploy_queue::fleet::call;
+    // The tool's requests are named by Fleetlayer, so they pass whatever server.auth says
+    let state = app_with_auth(Auth::Tokens { user_header: None });
+    let entry = call(&state, "join", "web-1@laptop", join_args(1)).await.unwrap();
+    assert_eq!(entry["owner"], "web-1@laptop");
+    assert_eq!((entry["agent"].as_str(), entry["host"].as_str()), (Some("web-1"), Some("laptop")));
+
+    let refused = call(&state, "take", "web-2@server", json!({"pr": 1})).await.unwrap_err();
+    assert_eq!(refused, "PR #1 joined as web-1@laptop: only that session acts for it");
+    let refused = call(&state, "release", "web-2@server", json!({"pr": 1, "outcome": "shipped"})).await.unwrap_err();
+    assert!(refused.contains("only that session"), "{refused}");
+
+    let taken = call(&state, "take", "web-1@laptop", json!({"pr": 1})).await.unwrap();
+    assert_eq!(taken["section"], "staging");
+    // Holding is for whoever the policy lets call it, and names them
+    let held = call(&state, "hold", "web-2@server", json!({"pr": 1, "note": "Alex is away"})).await.unwrap();
+    assert_eq!(held["status"], "Put on hold by web-2@server: Alex is away");
+    // A script isn't a session
+    assert!(call(&state, "queue", "-@laptop", json!({})).await.is_err());
+    let (_, changes) = call_from(&state, Method::GET, "/api/changes", None, None).await;
+    assert_eq!(changes[0]["ip"], "unknown (session web-2@server)");
+}
+
+#[tokio::test]
+async fn an_http_join_never_sets_an_owner() {
+    let state = app();
+    let mut body = join_args(2);
+    body["person"] = json!("Sam");
+    body["agent"] = json!("web-2");
+    body["host"] = json!("laptop");
+    body["owner"] = json!("web-1@laptop");
+    let (status, entry) = post(&state, "/api/entries", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{entry}");
+    assert!(entry["owner"].is_null(), "{entry}");
+    let refused = deploy_queue::fleet::call(&state, "take", "web-1@laptop", json!({"pr": 2})).await.unwrap_err();
+    assert!(refused.contains("without Fleetlayer"), "{refused}");
+}

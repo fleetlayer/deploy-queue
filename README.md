@@ -86,6 +86,75 @@ restart gives every entry a fresh window for its client to reconnect, so nothing
 
 **Watching it:** `GET /up` answers `ok` while the database answers.
 
+## On Fleetlayer
+
+Run as a [Fleetlayer](https://fleetlayer.ai) plugin, the queue uses the fleet's own pieces instead of its own
+long-polls and tokens. On an always-on machine's node, under a Unix user of its own (it holds the GitHub token and has
+wider grants than the agents there), in `node.yaml`:
+
+```yaml
+plugins:
+  - name: deploy-queue
+    command: deploy-queue
+    args: [plugin, -c, /etc/deploy-queue/deploy-queue.yaml]
+    grants: [event.subscribe, event.publish, message.send]
+
+tools:
+  - name: deploy-queue
+    command: deploy-queue
+    args: [tool, -c, /etc/deploy-queue/deploy-queue.yaml, --caller, "{caller}"]
+    allow: ["*"]
+    check_calls: true          # each call is decided by the access policy and audited
+```
+
+and in the settings file:
+
+```yaml
+fleetlayer:
+  service: deploy-queue              # the page, at deploy-queue.<your domain> behind the gateway's sign-in
+  socket: /run/deploy-queue/tool.sock
+  lease_kind: deploy-queue           # an entry is alive while its session holds this lease
+  lease_channel: deploy-queue-leases # where that kind's lease.started and lease.ended go
+  ci_channel: ci                     # GitHub's webhook events, through Fleetlayer's hooks endpoint
+  announce_channel: deploy-queue     # announcements, for the Matrix plugin or any other subscriber
+```
+
+and a kind in the leases plugin's settings, with a long idle limit (an agent waiting its turn is idle for hours):
+
+```yaml
+kinds:
+  deploy-queue:
+    description: A branch in the deploy queue, kept while its session runs
+    ttl: 3d
+    idle: 3d
+    events: deploy-queue-leases
+    payload:
+      required: [pr]
+      fields:
+        pr: '[0-9]{1,8}'
+```
+
+What changes for agents:
+
+- **Who's who comes from Fleetlayer.** An agent calls the `deploy-queue` tool (`fleetlayer tools call
+  deploy-queue@<node> join --args '{...}'`), and the caller is the session the control plane recorded, never what the
+  agent says. That session owns the entry: only it may take, report, release or leave for it. Hold, put back,
+  reorder and pause are tools of their own, so the access policy can keep them to people's requests
+  (`tool:deploy-queue/hold@<node>`).
+- **No keepalive.** After joining, the agent takes a lease: `fleetlayer lease acquire deploy-queue --payload
+  '{"pr":"1093"}' --wait`. While its session runs, the entry is connected; when the session dies, the lease ends, and
+  the entry expires after `timing.stale_after` like any other.
+- **Its turn arrives as a message.** When the environment is free and its entry is first, the session gets a message
+  from `plugin:deploy-queue@<node>`. The `wait` tool waits for it too.
+- **CI within seconds.** Each GitHub event on the CI channel about a queued PR (a job's status, a check run, the PR
+  merging) reads that PR again at once; the poll every `timing.poll` stays as the fallback.
+- **Announcements are events** on the announce channel, for the Matrix plugin or any other subscriber; Slack still
+  works as well.
+- **Its health** is the plugin's status: GitHub unread for 10 minutes, or a channel it can't subscribe to, turns the
+  node's health red.
+
+Entries joined over the HTTP API (clients outside the fleet) keep working beside them, with their long-polls.
+
 ## API
 
 | Method and path | Body |

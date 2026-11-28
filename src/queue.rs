@@ -218,7 +218,16 @@ PRAGMA user_version = 9;
 COMMIT;
 ";
 
-pub const LATEST_VERSION: i64 = 9;
+/// The session that joined, as Fleetlayer's control plane named it (`<tab>@<node>`), for entries that joined through
+/// the shared tool. Only that session may act for the entry there, and its leases keep the entry alive.
+const SCHEMA_V10: &str = "
+BEGIN;
+ALTER TABLE entries ADD COLUMN owner TEXT;
+PRAGMA user_version = 10;
+COMMIT;
+";
+
+pub const LATEST_VERSION: i64 = 10;
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -251,6 +260,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 9 {
         conn.execute_batch(SCHEMA_V9)?;
+    }
+    if version < 10 {
+        conn.execute_batch(SCHEMA_V10)?;
     }
     Ok(())
 }
@@ -387,6 +399,8 @@ pub struct Entry {
     /// The racks its agent has started approving a deploy to (`start_deploy`), until the deploy is live there.
     pub deploy_racks: Vec<String>,
     pub deploy_at: Option<i64>,
+    /// The session that joined through Fleetlayer's shared tool (`<tab>@<node>`), when it did.
+    pub owner: Option<String>,
 }
 
 fn expires(section: Section, qa_result: Option<QaResult>) -> bool {
@@ -406,7 +420,7 @@ impl Entry {
 const COLUMNS: &str = "id, pr_number, pr_url, pr_title, branch, sha, summary, person, agent, host, resume, section, \
                        position, status, status_at, joined_at, took_at, finished_at, outcome, outcome_note, last_seen_at, \
                        phase, phase_at, ci_state, failed_job, qa_result, qa_sha, held_from, held_phase, deploy_racks, \
-                       deploy_at";
+                       deploy_at, owner";
 
 fn entry_from_row(r: &Row<'_>) -> rusqlite::Result<Entry> {
     let phase: String = r.get(21)?;
@@ -451,6 +465,7 @@ fn entry_from_row(r: &Row<'_>) -> rusqlite::Result<Entry> {
             .map(|racks| racks.split(',').filter(|r| !r.is_empty()).map(str::to_owned).collect())
             .unwrap_or_default(),
         deploy_at: r.get(30)?,
+        owner: r.get(31)?,
     })
 }
 
@@ -569,6 +584,9 @@ pub struct NewEntry {
     pub host: String,
     #[serde(default)]
     pub resume: String,
+    /// Set by the server for a join through the shared tool, never taken from a request's body.
+    #[serde(skip)]
+    pub owner: Option<String>,
 }
 
 impl NewEntry {
@@ -613,8 +631,8 @@ pub fn join(conn: &mut Connection, new: &NewEntry, now: i64) -> Result<Entry> {
         })?;
     tx.execute(
         "INSERT INTO entries (pr_number, pr_url, pr_title, branch, sha, summary, person, agent, host, resume, section, \
-         position, status, status_at, phase, phase_at, joined_at, last_seen_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'waiting', ?11, '', ?12, 'waiting', ?12, ?12, ?12)",
+         position, status, status_at, phase, phase_at, joined_at, last_seen_at, owner) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'waiting', ?11, '', ?12, 'waiting', ?12, ?12, ?12, ?13)",
         params![
             new.pr_number,
             new.pr_url.trim(),
@@ -627,7 +645,8 @@ pub fn join(conn: &mut Connection, new: &NewEntry, now: i64) -> Result<Entry> {
             new.host.trim(),
             new.resume.trim(),
             position,
-            now
+            now,
+            new.owner
         ],
     )?;
     let entry = get(&tx, tx.last_insert_rowid())?;

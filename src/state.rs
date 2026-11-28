@@ -1,7 +1,8 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use rusqlite::Connection;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::claims;
 use crate::config::{Config, StepKind};
@@ -20,6 +21,11 @@ struct Inner {
     version: watch::Sender<u64>,
     config: Arc<Config>,
     slack: Option<Slack>,
+    /// Announcements also go here when it runs as a Fleetlayer plugin (published as events).
+    announce: OnceLock<mpsc::UnboundedSender<String>>,
+    /// When a GitHub sync last read every PR it tried (0: never).
+    github_ok_at: AtomicI64,
+    started_at: i64,
 }
 
 impl AppState {
@@ -28,7 +34,15 @@ impl AppState {
         queue::refresh_seen(&conn, now)?;
         claims::refresh_seen(&conn, now)?;
         let (version, _) = watch::channel(1);
-        Ok(Self(Arc::new(Inner { db: Mutex::new(conn), version, config, slack })))
+        Ok(Self(Arc::new(Inner {
+            db: Mutex::new(conn),
+            version,
+            config,
+            slack,
+            announce: OnceLock::new(),
+            github_ok_at: AtomicI64::new(0),
+            started_at: now,
+        })))
     }
 
     /// Never hold this across an await.
@@ -54,9 +68,27 @@ impl AppState {
     }
 
     pub fn notify(&self, text: String) {
+        if let Some(tx) = self.0.announce.get() {
+            let _ = tx.send(text.clone());
+        }
         if let Some(slack) = &self.0.slack {
             slack.post(text);
         }
+    }
+
+    /// Announcements also reach `tx` (as Slack-formatted text).
+    pub fn announce_to(&self, tx: mpsc::UnboundedSender<String>) {
+        let _ = self.0.announce.set(tx);
+    }
+
+    /// When the server started.
+    pub fn started_at(&self) -> i64 {
+        self.0.started_at
+    }
+
+    /// When a GitHub sync last read every PR it tried; 0 before the first.
+    pub fn github_ok_at(&self) -> i64 {
+        self.0.github_ok_at.load(Ordering::Relaxed)
     }
 
     /// Expires entries and Terraform claims whose clients are gone, and prunes old Done ones. The server runs it every
@@ -114,17 +146,31 @@ impl AppState {
     /// Reads every active entry's PR from GitHub and applies what it shows. The server runs it every 30 seconds when
     /// it has a GitHub token. A PR GitHub can't read keeps its entry as it is.
     pub async fn sync_github(&self, github: &GitHub) {
+        self.sync_prs(github, None).await
+    }
+
+    /// Like `sync_github`, for only the active entries whose PR is in `only` (a webhook said something changed).
+    pub async fn sync_prs(&self, github: &GitHub, only: Option<&[i64]>) {
         let active = match self.active_prs() {
             Ok(active) => active,
             Err(e) => return tracing::error!(error = %e, "listing entries for the GitHub sync failed"),
         };
+        let active: Vec<(i64, i64)> =
+            active.into_iter().filter(|(_, pr)| only.is_none_or(|only| only.contains(pr))).collect();
         let mut observed = Vec::with_capacity(active.len());
+        let mut all_read = true;
         // Outside the database lock: each read takes a moment
         for (id, pr_number) in active {
             match github.pr(self.config(), pr_number).await {
                 Ok(pr) => observed.push((id, pr)),
-                Err(e) => tracing::warn!(pr = pr_number, error = %e, "reading the PR from GitHub failed"),
+                Err(e) => {
+                    all_read = false;
+                    tracing::warn!(pr = pr_number, error = %e, "reading the PR from GitHub failed")
+                }
             }
+        }
+        if all_read && only.is_none() {
+            self.0.github_ok_at.store(now(), Ordering::Relaxed);
         }
         if let Err(e) = self.apply_github(&observed, now()) {
             tracing::error!(error = %e, "applying the GitHub sync failed");

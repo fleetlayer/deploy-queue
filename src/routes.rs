@@ -9,7 +9,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use crate::auth;
@@ -61,12 +61,35 @@ pub fn router(state: AppState) -> Router {
 
 /// Who made a change: a token's client, or the person a signing-in proxy named. Recorded with every change.
 #[derive(Clone)]
-struct Client(String);
+pub(crate) struct Client(pub(crate) String);
+
+/// The prefix of a client that's a Fleetlayer session, named by the control plane through the shared tool.
+const SESSION: &str = "session ";
+
+/// A request from the shared tool (`fleet.rs`), as the session the control plane named. It never crosses the network:
+/// the caller travels as a request extension, which nothing outside the process can set.
+pub async fn internal(state: &AppState, caller: &str, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("a request");
+    request.extensions_mut().insert(Client(format!("{SESSION}{caller}")));
+    let response = match tower::ServiceExt::oneshot(router(state.clone()), request).await {
+        Ok(r) => r,
+        Err(never) => match never {},
+    };
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 4 << 20).await.unwrap_or_default();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
 
 /// Every request that changes the queue needs a token (or a signed-in person) when `server.auth` is `tokens`. Reads
 /// don't: anyone who can reach the server can see the queue.
 async fn authorize(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
-    if matches!(*request.method(), Method::GET | Method::HEAD) {
+    // Reads, and the shared tool's requests (already named by the control plane)
+    if matches!(*request.method(), Method::GET | Method::HEAD) || request.extensions().get::<Client>().is_some() {
         return next.run(request).await;
     }
     let Auth::Tokens { user_header } = &state.config().server.auth else {
@@ -244,8 +267,10 @@ async fn api_active_for_pr(
 async fn api_join(
     State(state): State<AppState>,
     ip: ClientIp,
-    Json(new): Json<queue::NewEntry>,
+    client: Option<axum::Extension<Client>>,
+    Json(mut new): Json<queue::NewEntry>,
 ) -> ApiResult<Response> {
+    new.owner = client.and_then(|c| c.0 .0.strip_prefix(SESSION).map(str::to_owned));
     let entry = queue::join(&mut state.db(), &new, now())?;
     tracing::info!(pr = entry.pr_number, person = %entry.person, agent = %entry.agent, ip = %ip.0, "joined");
     record(&state, "join", &entry, Some(entry.person.as_str()), &ip);

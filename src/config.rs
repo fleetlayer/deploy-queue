@@ -50,6 +50,25 @@ pub struct Config {
     /// One line under the page: where the instructions for agents live.
     pub footer: String,
     pub server: Server,
+    /// How it runs as a Fleetlayer plugin (`deploy-queue plugin`).
+    pub fleetlayer: Fleetlayer,
+}
+
+/// The Fleetlayer side: the shared tool's socket, the lease kind that keeps entries alive, and the channels.
+#[derive(Debug, Clone)]
+pub struct Fleetlayer {
+    /// The name the page is announced under (the gateway serves it at `<service>.<domain>`).
+    pub service: String,
+    /// Where `deploy-queue tool` reaches the running plugin. Only the node's Unix user can open it.
+    pub socket: PathBuf,
+    /// An entry's client is connected while its session holds a lease of this kind with `{"pr": "<number>"}`.
+    pub lease_kind: String,
+    /// The channel that kind's `lease.started` and `lease.ended` events go to (its `events:`).
+    pub lease_channel: Option<String>,
+    /// GitHub webhook events (statuses, check runs, pull requests): each one about a queued PR reads it again at once.
+    pub ci_channel: Option<String>,
+    /// Announcements (taking and releasing staging, deploys, shipping) are published here as events.
+    pub announce_channel: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +199,19 @@ struct Raw {
     footer: String,
     #[serde(default)]
     server: RawServer,
+    #[serde(default)]
+    fleetlayer: RawFleetlayer,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawFleetlayer {
+    service: Option<String>,
+    socket: Option<PathBuf>,
+    lease_kind: Option<String>,
+    lease_channel: Option<String>,
+    ci_channel: Option<String>,
+    announce_channel: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -462,6 +494,16 @@ impl Config {
             auth,
         };
 
+        let f = raw.fleetlayer;
+        let socket = f.socket.unwrap_or_else(|| "deploy-queue.sock".into());
+        let fleetlayer = Fleetlayer {
+            service: f.service.unwrap_or_else(|| "deploy-queue".into()),
+            socket: if socket.is_absolute() { socket } else { base.join(socket) },
+            lease_kind: f.lease_kind.unwrap_or_else(|| "deploy-queue".into()),
+            lease_channel: f.lease_channel,
+            ci_channel: f.ci_channel,
+            announce_channel: f.announce_channel,
+        };
         if !problems.is_empty() {
             return Err(problems.join("\n"));
         }
@@ -480,6 +522,7 @@ impl Config {
             cli: raw.cli,
             footer: raw.footer,
             server,
+            fleetlayer,
         })
     }
 

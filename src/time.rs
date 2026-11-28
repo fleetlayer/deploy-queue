@@ -26,6 +26,14 @@ pub fn fmt_utc(ts: i64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", secs / 3600, secs % 3600 / 60)
 }
 
+/// "2026-10-29T04:30:07Z", for events.
+pub fn fmt_rfc3339(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
 /// Unix time from GitHub's timestamps: "2026-11-07T04:39:36Z".
 pub fn parse_utc(text: &str) -> Option<i64> {
     let b = text.as_bytes();
