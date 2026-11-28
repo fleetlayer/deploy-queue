@@ -1,0 +1,26 @@
+[package]
+name = "deploy-queue"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license-file = "LICENSE"
+repository = "https://github.com/fleetlayer/deploy-queue"
+description = "Branches take turns on a shared environment, with claims on shared infrastructure and a live page. Built on Fleetlayer."
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+yaml_serde = "0.10"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

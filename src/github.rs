@@ -1,0 +1,241 @@
+//! Reads each queued PR and its head commit's CI from GitHub: commit statuses (many CI services report each job as
+//! one) and, when the settings ask, check runs (GitHub Actions jobs).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+
+use crate::config::Config;
+use crate::pipeline::PrState;
+use crate::time::parse_utc;
+
+#[derive(Clone)]
+pub struct GitHub {
+    client: reqwest::Client,
+    token: String,
+    /// `owner/name`
+    repo: String,
+    api: String,
+}
+
+/// Whether a PR is still open, and if not, how it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrEnd {
+    Open,
+    /// When it merged, if GitHub says.
+    Merged {
+        at: Option<i64>,
+    },
+    Closed,
+}
+
+#[derive(Deserialize)]
+struct Pull {
+    head: Head,
+    base: Base,
+    merged: bool,
+    merged_at: Option<String>,
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct Head {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct Base {
+    #[serde(rename = "ref")]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Combined {
+    state: String,
+    statuses: Vec<Status>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Status {
+    pub context: String,
+    pub state: String,
+}
+
+#[derive(Deserialize)]
+struct CheckRuns {
+    check_runs: Vec<CheckRun>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CheckRun {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
+impl GitHub {
+    pub fn new(token: String, repo: String) -> Self {
+        Self::with_api(token, repo, "https://api.github.com".into())
+    }
+
+    /// For tests: a fake API.
+    pub fn with_api(token: String, repo: String, api: String) -> Self {
+        let client = reqwest::Client::builder()
+            .user_agent("fleetlayer-deploy-queue")
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("building the GitHub HTTP client");
+        Self { client, token, repo, api }
+    }
+
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    pub async fn pr(&self, config: &Config, number: i64) -> Result<PrState, String> {
+        let pull: Pull = self.get(&format!("pulls/{number}")).await?;
+        let combined: Combined = self.get(&format!("commits/{}/status?per_page=100", pull.head.sha)).await?;
+        let mut jobs = job_states(config, &combined.statuses);
+        let mut ci_state = combined.state;
+        if config.ci.check_runs {
+            let runs: CheckRuns = self.get(&format!("commits/{}/check-runs?per_page=100", pull.head.sha)).await?;
+            let from_runs = check_run_states(config, &runs.check_runs);
+            ci_state = combine(&ci_state, combined.statuses.is_empty(), &from_runs);
+            jobs.extend(from_runs);
+        }
+        Ok(PrState {
+            head_sha: pull.head.sha,
+            base: pull.base.name,
+            merged: pull.merged,
+            closed: pull.state == "closed",
+            ci_state,
+            jobs,
+        })
+    }
+
+    /// How a PR ended, without its CI jobs: one request.
+    pub async fn pr_end(&self, number: i64) -> Result<PrEnd, String> {
+        let pull: Pull = self.get(&format!("pulls/{number}")).await?;
+        Ok(if pull.merged {
+            PrEnd::Merged { at: pull.merged_at.as_deref().and_then(parse_utc) }
+        } else if pull.state == "closed" {
+            PrEnd::Closed
+        } else {
+            PrEnd::Open
+        })
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        let url = format!("{}/repos/{}/{path}", self.api, self.repo);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.token)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .map_err(|e| format!("GET {url}: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("GET {url}: HTTP {status}: {}", body.chars().take(200).collect::<String>()));
+        }
+        response.json().await.map_err(|e| format!("GET {url}: {e}"))
+    }
+}
+
+/// `ci/example: build_deploy/approve_deploy_staging` → `approve_deploy_staging`, for contexts that start with one
+/// of the settings' prefixes (all of them when there are none). Ignored jobs are left out.
+pub fn job_states(config: &Config, statuses: &[Status]) -> BTreeMap<String, String> {
+    statuses
+        .iter()
+        .filter_map(|s| {
+            let job = if config.ci.status_prefixes.is_empty() {
+                s.context.as_str()
+            } else {
+                config.ci.status_prefixes.iter().find_map(|p| s.context.strip_prefix(p.as_str()))?
+            };
+            let job = job.rsplit('/').next().unwrap_or(job);
+            config.reads_job(job).then(|| (job.to_string(), s.state.clone()))
+        })
+        .collect()
+}
+
+/// Check runs as job states: queued or running is `pending`; a finished run is `success` (also neutral and skipped)
+/// or `failure`.
+pub fn check_run_states(config: &Config, runs: &[CheckRun]) -> BTreeMap<String, String> {
+    runs.iter()
+        .filter(|r| config.reads_job(&r.name))
+        .map(|r| {
+            let state = match (r.status.as_str(), r.conclusion.as_deref()) {
+                ("completed", Some("success" | "neutral" | "skipped")) => "success",
+                ("completed", Some("cancelled" | "stale")) => "error",
+                ("completed", _) => "failure",
+                _ => "pending",
+            };
+            (r.name.clone(), state.to_string())
+        })
+        .collect()
+}
+
+/// The commit's CI overall, from its combined status and its check runs.
+fn combine(status_state: &str, no_statuses: bool, runs: &BTreeMap<String, String>) -> String {
+    let mut states: Vec<&str> = runs.values().map(String::as_str).collect();
+    if !no_statuses {
+        states.push(status_state);
+    }
+    if states.iter().any(|s| matches!(*s, "failure" | "error")) {
+        "failure".into()
+    } else if states.contains(&"pending") {
+        "pending".into()
+    } else if states.is_empty() {
+        status_state.into()
+    } else {
+        "success".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn config() -> Config {
+        Config::parse(include_str!("../examples/deploy-queue.yaml"), Path::new("/tmp")).unwrap()
+    }
+
+    #[test]
+    fn reads_job_names_from_statuses() {
+        let statuses: Vec<Status> = serde_json::from_str(
+            r#"[{"context": "ci/example: promote_staging", "state": "pending"},
+                {"context": "ci/example: build/approve_deploy_us", "state": "success"},
+                {"context": "ci/example: build/migrate_us", "state": "success"},
+                {"context": "CodeRabbit", "state": "success"}]"#,
+        )
+        .unwrap();
+        let jobs = job_states(&config(), &statuses);
+        assert_eq!(jobs.len(), 2, "{jobs:?}");
+        assert_eq!(jobs["promote_staging"], "pending");
+        assert_eq!(jobs["migrate_us"], "success");
+    }
+
+    #[test]
+    fn reads_check_runs() {
+        let runs: Vec<CheckRun> = serde_json::from_str(
+            r#"[{"name": "test", "status": "completed", "conclusion": "success"},
+                {"name": "deploy", "status": "in_progress", "conclusion": null},
+                {"name": "lint", "status": "completed", "conclusion": "failure"}]"#,
+        )
+        .unwrap();
+        let jobs = check_run_states(&config(), &runs);
+        assert_eq!(jobs["test"], "success");
+        assert_eq!(jobs["deploy"], "pending");
+        assert_eq!(jobs["lint"], "failure");
+        assert_eq!(combine("pending", true, &jobs), "failure");
+        assert_eq!(combine("success", false, &BTreeMap::new()), "success");
+    }
+}

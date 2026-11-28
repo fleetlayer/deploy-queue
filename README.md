@@ -1,0 +1,123 @@
+# Deploy Queue
+
+Branches take turns on a shared environment. When several people and their coding agents ship to one staging
+environment, one branch holds staging at a time, from its staging deploy through QA until its production deploys are
+live and it's merged. The rest wait in line, and a page shows where every branch is, live: who holds staging and which
+step its deploy is on, who's next, whose CI is red, what shipped today.
+
+It also keeps **claims** on shared infrastructure (Terraform modules, say), so two sessions don't plan and apply over
+each other, and an apply and a deploy on the same environment wait for each other.
+
+Deploy Queue is built on [Fleetlayer](https://fleetlayer.ai), and runs on its own too. It's source-available under the
+[Functional Source License](LICENSE) (FSL-1.1-ALv2), which becomes Apache 2.0 two years after each release.
+
+## How it works
+
+- **Staging, Waiting, On hold, Done.** An agent joins with its PR when the branch is ready (its person decides when
+  that is). Only the top entry in Waiting can take staging, and only when it's empty. The holder releases it as shipped
+  or backed off; an entry in Waiting or On hold can leave. A person (or an agent they asked) can reorder Waiting, or put
+  an entry on hold when its owner is away. The server enforces this in SQLite transactions, and unique indexes keep one
+  holder and one active entry per PR. A PR that joins again replaces its Done entry.
+- **The holder's steps come from CI.** The settings list the steps a branch goes through while it holds staging:
+  approvals, deploys (each made of CI jobs), a report the agent gives (staging QA) and the merge. Every 30 seconds the
+  server reads each active PR and its head commit's CI jobs from GitHub (commit statuses, which CircleCI and others
+  report per job, and check runs, for GitHub Actions) and works out the holder's step. A failed deploy job shows as
+  Deploy failed. When CI merges the PR, staging is released as shipped and the next entry's turn starts. A waiting PR
+  that's merged or closed leaves, and a waiting entry's CI shows on its card.
+- **Approvals stay in your deploy tool.** The queue shows "waiting for approval", and where it happens, but approves
+  nothing. A project with continuous deployment simply has no approval steps.
+- **Live clients, or the entry expires.** Each agent keeps a long-poll open while its entry is in the queue. An entry
+  with no client for `timing.stale_after` (5 minutes) moves to Done as expired, so a crashed session or a laptop that
+  went to sleep frees staging by itself. A holder whose report (QA) passed doesn't expire: it only waits for its
+  production deploys and the merge. An expired entry whose PR merges later becomes Shipped (it held staging) or Left.
+- **Pausing the queue**, e.g. overnight: every long-poll returns at once so agents stop, nothing expires, nobody takes
+  staging and no deploy approval starts. When it runs again, entries whose clients haven't reconnected keep their
+  places for `timing.resume_grace` (an hour) while their person gets back to each session.
+- **Claims.** A session claims the components it works on (`racks/us`, `dns`) before it plans or applies them. Claims
+  on other components never wait; a claim that shares a component waits in line. A component can belong to an
+  environment (`claims.components`): then an apply on it waits while the holder deploys there, and the holder's
+  approval of a deploy there waits while the apply runs.
+- **Where changes came from.** Every request that changes the queue is kept for a year in the `changes` table, with
+  the client's address and its token's name: `GET /api/changes?pr=1278`.
+- **Announcements** go to a Slack channel when one is set up: taking and releasing staging, a holder expiring, its
+  report, a failed deploy, the production deploy starting, shipping.
+
+## Running it
+
+```sh
+deploy-queue check -c deploy-queue.yaml     # lists every problem in the settings
+deploy-queue serve -c deploy-queue.yaml
+deploy-queue token add laptop -c deploy-queue.yaml   # one token per client, printed once
+```
+
+`examples/deploy-queue.yaml` is a full example, with each setting explained. In short:
+
+| Setting | |
+|---|---|
+| `holds` | The environment one branch holds at a time (one of `environments`). |
+| `environments` | Every environment the pipeline deploys to, in order, with a label each. |
+| `steps` | What the holder goes through: `approval`, `deploy` (its `environments`, the CI `jobs` it's made of, and the `live` jobs that mean it's done), `report` (the agent reports passed or failed) and `merge`. Each step's `id` is stored as the holder's phase, so keep it stable. |
+| `failure_jobs`, `shipped_job` | Jobs whose failure is a failed deploy; a job whose success means the branch shipped. |
+| `ci` | `status_prefixes` (commit status contexts that are CI jobs), `check_runs` (also read GitHub Actions jobs), `ignore` (jobs that report success before anything happened). |
+| `github` | `repo`, and a read-only token: `token_file`, or `token_env` (default `GITHUB_TOKEN`). |
+| `claims` | `label` for the section, and `components`: patterns with `{environment}`, or an `environment` each. |
+| `timing` | `warn_after`, `stale_after`, `poll`, `resume_grace`. |
+| `slack` | `channel`, and the bot's token: `token_file` or `token_env` (default `SLACK_BOT_TOKEN`). |
+| `server` | `listen`, `database`, and `auth`: `tokens` (the default) or `open`. With `user_header`, a signing-in proxy in front names the person on the page's requests. |
+
+Secrets never go in the settings file: only the path of a file that holds one, or a variable's name.
+
+**Who may change the queue.** With `auth: tokens`, every request that changes the queue needs a client's token
+(`Authorization: Bearer dq_...`), or, from the page behind a signing-in proxy, the header the proxy sets
+(`user_header`). Only each token's SHA-256 is stored. Reads stay open to whoever can reach the server, so put it on a
+private network or behind sign-in. Set `user_header` only when nothing but that proxy can reach the server: anyone who
+reaches it directly could send the header. `auth: open` lets anyone who can reach it change the queue, for a private
+network that already decides who that is.
+
+**Its state** is one SQLite database (`server.database`): copy it to move the queue. Run one server per database. A
+restart gives every entry a fresh window for its client to reconnect, so nothing expires because of a deploy.
+
+**Watching it:** `GET /up` answers `ok` while the database answers.
+
+## API
+
+| Method and path | Body |
+|---|---|
+| `GET /api/queue` | `version`, `warn_after_secs`, `stale_after_secs`, `staging` (the holder), `waiting`, `on_hold`, `done`, `terraform` (the claims), `paused`, `resumed_at` |
+| `POST /api/pause` | `actor`, optional `note` (why, and when it runs again) |
+| `POST /api/unpause` | `actor` |
+| `GET /api/changes` | The latest 200 changes, newest first; `?pr=1278` for one PR's |
+| `POST /api/entries` | `pr_number, pr_url, pr_title, branch, sha, summary, person, agent, host, resume` (join) |
+| `GET /api/prs/:pr_number` | The PR's active entry (404 if none); `?include_done=true` falls back to Done |
+| `GET /api/entries/:id/watch` | `?until=turn\|done&timeout=25`: the long-poll that keeps an entry alive; returns `entry`, `turn`, `done`, `paused` |
+| `POST /api/entries/:id/take` | `{}` |
+| `POST /api/entries/:id/status` | `status` (a note shown under the phase), optional `sha` |
+| `POST /api/entries/:id/qa` | `result` (`passed` or `failed`), `note` (required when failed), optional `sha` tested |
+| `POST /api/entries/:id/release` | `outcome` (`shipped` or `backed_off`), `note` (required when backed off) |
+| `POST /api/entries/:id/leave` | Optional `note` |
+| `POST /api/entries/:id/move` | `to` (`top`, `up`, `down`, `bottom` or a position from 1), `actor` |
+| `POST /api/entries/:id/hold` | `actor`, optional `note` |
+| `POST /api/entries/:id/resume` | Optional `actor` |
+| `POST /api/entries/:id/deploy` | `racks`: the environments the holder is about to approve a deploy to; 409 while a claim's apply runs there |
+| `GET /api/claims` | `held`, `waiting`, and the latest finished claims in `done` |
+| `POST /api/claims` | `components, purpose, person, agent, host, resume`: held now, or waiting in line |
+| `GET /api/claims/:id/watch` | `?until=held\|done&timeout=25`: keeps a claim alive; returns `claim`, `held`, `done`, `waiting_for` |
+| `POST /api/claims/:id/status` | `status` |
+| `POST /api/claims/:id/apply` | `component`: an apply starts; 409 while the holder deploys to its environment |
+| `POST /api/claims/:id/applied` | Optional `failed` |
+| `POST /api/claims/:id/release` | Optional `actor` |
+| `GET /up` | Health check |
+
+Errors are `{"error": "..."}` with 401 (no token), 404, 409 (a queue rule: "PR #1093 holds staging") or 422. The
+holder is `staging` in the API whatever the environment is called.
+
+## Development
+
+Builds and tests run on a build server (`scripts/on-dev test`, with the host in `.dev-host`). Locally:
+
+```sh
+cargo test
+deploy-queue serve -c examples/deploy-queue.yaml    # http://localhost:8080
+```
+
+Every push to `main` runs the tests and pushes `ghcr.io/fleetlayer/deploy-queue:<git sha>`.

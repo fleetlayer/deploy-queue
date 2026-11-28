@@ -1,0 +1,76 @@
+# An example: a web app whose branches take turns on staging, then deploy to two production regions after a person
+# approves them in the team's deploy tool. CI reports each job as a commit status on GitHub.
+title: Deploy queue
+holds: staging              # one branch holds staging at a time
+
+environments:               # in deploy order
+  - {id: staging, label: Staging}
+  - {id: us, label: US}
+  - {id: eu, label: EU}
+
+# What the branch holding staging goes through. The ids are stored as its phase: keep them stable.
+steps:
+  - id: awaiting_staging_approval
+    kind: approval
+    label: Approve staging
+    phase: Waiting for staging approval
+  - id: deploying_staging
+    kind: deploy
+    label: Deploy staging
+    phase: Deploying to staging
+    environments: [staging]
+    jobs: ["build_release_staging", "migrate_staging", "promote*_staging"]
+    live: ["promote_staging"]
+  - id: staging_qa
+    kind: report            # the agent reports passed or failed
+    label: Staging QA
+    phase: Staging QA
+    failed_phase: "QA failed: fixing"
+  - id: awaiting_production_approval
+    kind: approval
+    label: Approve US and EU
+    phase: Waiting for US and EU approval
+    approval_in: the deploy tool
+  - id: deploying_production
+    kind: deploy
+    label: Deploy US and EU
+    phase: Deploying to US and EU
+    environments: [us, eu]
+    jobs: ["build_release_us", "build_release_eu", "migrate_us", "migrate_eu", "promote*_us", "promote*_eu"]
+    live: ["promote_us", "promote_eu"]
+  - id: merging
+    kind: merge
+    label: Merge
+    phase: "Live in US and EU: merging"
+
+failure_jobs: ["build_release_*", "migrate_*", "promote*", "smoke_test_staging", "merge_branch"]
+shipped_job: merge_branch   # CI merges the branch once production is live
+
+ci:
+  status_prefixes: ["ci/example: "]
+  check_runs: false
+  ignore: ["approve_*"]     # approval holds report success before anyone approves
+
+github:
+  repo: example-org/web-app
+  token_env: GITHUB_TOKEN   # read-only: pull requests and commit statuses
+
+claims:
+  label: Terraform
+  components:
+    - pattern: "racks/{environment}"
+    - pattern: "resources/{environment}"
+
+timing:
+  warn_after: 2m
+  stale_after: 5m
+  poll: 30s
+  resume_grace: 1h
+
+cli: bin/deploy-queue
+footer: "How agents use it: `docs/deploy-queue.md` in the app's repo."
+
+server:
+  listen: 0.0.0.0:8080
+  database: deploy-queue.sqlite3
+  auth: tokens
