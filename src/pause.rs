@@ -56,6 +56,8 @@ pub fn pause(conn: &Connection, actor: &str, note: &str, now: i64) -> Result<(Pa
     if actor.is_empty() {
         return Err(QueueError::Invalid("actor is required: who is pausing the queue".into()));
     }
+    crate::queue::capped("note", note, 1000)?;
+    crate::queue::capped("actor", actor, 200)?;
     if let Some(pause) = get(conn)? {
         return Ok((pause, false));
     }

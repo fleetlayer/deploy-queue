@@ -609,8 +609,59 @@ impl NewEntry {
                 return Err(QueueError::Invalid(format!("{name} is required")));
             }
         }
+        for (name, value, max) in [
+            ("pr_title", &self.pr_title, 300),
+            ("summary", &self.summary, 2000),
+            ("branch", &self.branch, 255),
+            ("person", &self.person, 100),
+            ("agent", &self.agent, 100),
+            ("host", &self.host, 100),
+            ("resume", &self.resume, 500),
+        ] {
+            capped(name, value, max)?;
+        }
+        let sha = self.sha.trim();
+        if !(7..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(QueueError::Invalid("sha is a commit's hex digits".into()));
+        }
+        // The link on the page and in announcements: the project's own PR, never another address
+        let config = current();
+        let url = self.pr_url.trim();
+        match &config.github {
+            Some(g) if url != format!("https://github.com/{}/pull/{}", g.repo, self.pr_number) => {
+                return Err(QueueError::Invalid(format!(
+                    "pr_url is https://github.com/{}/pull/{}",
+                    g.repo, self.pr_number
+                )));
+            }
+            None if !url.starts_with("https://") || url.contains(['<', '>', '|', '"', ' ']) => {
+                return Err(QueueError::Invalid("pr_url is the PR's https:// address".into()));
+            }
+            _ => {}
+        }
+        // People copy the resume command into a terminal: only what the settings call a resume command
+        let resume = self.resume.trim();
+        if !resume.is_empty() && !config.resume_pattern.is_match(resume) {
+            return Err(QueueError::Invalid(format!(
+                "resume doesn't look like a command that resumes a session ({})",
+                config.resume_pattern.as_str()
+            )));
+        }
         Ok(())
     }
+}
+
+/// Refuses text longer than `max` characters.
+pub fn capped(name: &str, value: &str, max: usize) -> Result<()> {
+    if value.chars().count() > max {
+        return Err(QueueError::Invalid(format!("{name} is longer than {max} characters")));
+    }
+    Ok(())
+}
+
+/// A note (a status, why it backed off, why it's on hold): at most 1000 characters.
+fn note_ok(note: Option<&str>) -> Result<()> {
+    note.map_or(Ok(()), |n| capped("note", n, 1000))
 }
 
 /// Adds an entry at the end of Waiting. It replaces the PR's Done entry, from when it expired, left or shipped before.
@@ -687,6 +738,12 @@ pub fn take(conn: &mut Connection, id: i64, now: i64) -> Result<Entry> {
 
 /// Updates an active entry's status text, and its SHA after a push.
 pub fn set_status(conn: &Connection, id: i64, status: &str, sha: Option<&str>, now: i64) -> Result<Entry> {
+    capped("status", status, 500)?;
+    if let Some(sha) = sha.map(str::trim).filter(|s| !s.is_empty()) {
+        if !(7..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(QueueError::Invalid("sha is a commit's hex digits".into()));
+        }
+    }
     let entry = active(conn, id)?;
     let status = status.trim();
     if status.is_empty() {
@@ -709,6 +766,7 @@ pub fn record_qa(
     sha: Option<&str>,
     now: i64,
 ) -> Result<Entry> {
+    note_ok(note)?;
     let entry = get(conn, id)?;
     if entry.section != Section::Staging {
         return Err(not_holder(&entry));
@@ -814,6 +872,7 @@ fn clear_live_racks(conn: &Connection, entry: &Entry, progress: &pipeline::Progr
 
 /// The holder gives staging back: shipped, or backed off (with why).
 pub fn release(conn: &Connection, id: i64, outcome: Outcome, note: Option<&str>, now: i64) -> Result<Entry> {
+    note_ok(note)?;
     let entry = get(conn, id)?;
     if entry.section != Section::Staging {
         return Err(not_holder(&entry));
@@ -835,6 +894,7 @@ pub fn release(conn: &Connection, id: i64, outcome: Outcome, note: Option<&str>,
 
 /// A Waiting or On hold entry leaves because its branch isn't ready.
 pub fn leave(conn: &Connection, id: i64, note: Option<&str>, now: i64) -> Result<Entry> {
+    note_ok(note)?;
     let entry = get(conn, id)?;
     match entry.section {
         Section::Waiting | Section::OnHold => {}
@@ -850,6 +910,8 @@ pub fn leave(conn: &Connection, id: i64, note: Option<&str>, now: i64) -> Result
 /// A person (or an agent they asked) takes an entry out of Staging or Waiting until its owner resumes it: the owner
 /// is away while it holds staging, or while it's their turn. It keeps nobody waiting and needs no client.
 pub fn hold(conn: &Connection, id: i64, actor: &str, note: Option<&str>, now: i64) -> Result<Entry> {
+    note_ok(note)?;
+    capped("actor", actor, 200)?;
     let entry = get(conn, id)?;
     match entry.section {
         Section::Staging | Section::Waiting => {}

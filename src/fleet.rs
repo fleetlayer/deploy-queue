@@ -60,6 +60,8 @@ struct Inner {
     peer: OnceLock<Peer>,
     /// PR number → the session holding its lease.
     leases: Mutex<HashMap<i64, String>>,
+    /// When a CI event last made each PR be read again.
+    last_read: Mutex<HashMap<i64, i64>>,
     /// The entry whose session was last told it's its turn.
     told_turn: Mutex<Option<i64>>,
     /// Problems with the node's channels, for the plugin's status.
@@ -76,6 +78,7 @@ impl Plugin {
                 url,
                 peer: OnceLock::new(),
                 leases: Mutex::new(HashMap::new()),
+                last_read: Mutex::new(HashMap::new()),
                 told_turn: Mutex::new(None),
                 subscribe_problems: Mutex::new(vec![]),
             }),
@@ -217,10 +220,25 @@ async fn event(inner: &Inner, e: &Value) {
     }
     if f.ci_channel.as_deref() == Some(channel) {
         let (Some(github), body) = (&inner.github, &e["body"]) else { return };
-        if body["repository"].as_str().is_some_and(|r| !r.eq_ignore_ascii_case(github.repo())) {
+        // Only the queue's own repository's events, and each PR at most once every 10 seconds: an event only says
+        // "read it again", and GitHub stays the truth
+        if !body["repository"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(github.repo())) {
             return;
         }
-        let prs = prs_for(inner, body);
+        let prs: Vec<i64> = {
+            let mut last = inner.last_read.lock().expect("lock");
+            let t = now();
+            prs_for(inner, body)
+                .into_iter()
+                .filter(|pr| {
+                    let fresh = last.get(pr).is_none_or(|at| t - at >= 10);
+                    if fresh {
+                        last.insert(*pr, t);
+                    }
+                    fresh
+                })
+                .collect()
+        };
         if !prs.is_empty() {
             inner.state.sync_prs(github, Some(&prs)).await;
         }
@@ -310,12 +328,23 @@ fn report_status(inner: &Inner) {
 /// Serves the shared tool's requests on the settings' socket: one JSON line in (`{op, caller, args}`), one out
 /// (`{result}` or `{error}`).
 pub async fn serve_socket(state: AppState, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    // In a folder only this user can open, so nobody reaches the socket in the moment before its own mode is set
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if !dir.exists() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let mode = std::fs::metadata(dir)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(std::io::Error::other(format!(
+            "{} is open to other users (mode {:o}): give the socket a folder of its own, chmod 700",
+            dir.display(),
+            mode & 0o777
+        )));
+    }
     let _ = std::fs::remove_file(path);
     let listener = tokio::net::UnixListener::bind(path)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     loop {
         let (stream, _) = listener.accept().await?;
         let state = state.clone();
@@ -431,5 +460,23 @@ mod tests {
             "PR #7 (https://github.com/o/r/pull/7) Fix <b> & more took staging."
         );
         assert_eq!(plain("no links"), "no links");
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn the_socket_needs_a_private_folder() {
+        let config = crate::config::install_example();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let state = crate::state::AppState::new(conn, config, None, 0).unwrap();
+        let dir = std::env::temp_dir().join(format!("dq-socket-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = super::serve_socket(state, &dir.join("tool.sock")).await.unwrap_err();
+        assert!(e.to_string().contains("open to other users"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

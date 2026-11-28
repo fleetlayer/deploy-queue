@@ -70,8 +70,20 @@ Secrets never go in the settings file: only the path of a file that holds one, o
 **Who may change the queue.** With `auth: tokens`, every request that changes the queue needs a client's token
 (`Authorization: Bearer dq_...`), or, from the page behind a signing-in proxy, the header the proxy sets
 (`user_header`). Only each token's SHA-256 is stored. Reads stay open to whoever can reach the server, so put it on a
-private network or behind sign-in. Set `user_header` only when nothing but that proxy can reach the server: anyone who
-reaches it directly could send the header. `auth: open` lets anyone who can reach it change the queue, for a private
+private network or behind sign-in. Set `user_header` only when nothing but that proxy can reach the server, and the
+proxy replaces or removes a `user_header` a client sends: otherwise anyone could send it and be anyone. A change must
+be JSON (`Content-Type: application/json`), and one from a browser must come from the page itself (its `Origin`), so
+another site's page can't make a signed-in person's browser change the queue. `server.writes` limits what the HTTP API
+takes: `all` (the default), `people` (only the people a signing-in proxy names; tokens can't change anything) or `none`.
+On Fleetlayer, `people` or `none` keeps every agent on the shared tool, where the access policy decides each call.
+
+An entry that joined through Fleetlayer's tool belongs to that session, whatever way a request comes in: only it may
+take, report, release or leave for it, and only it keeps the entry alive. The person or client recorded for a change
+(holding, moving, pausing) is the one that's signed in or holds the token, never what the request's body says.
+
+**Input limits**: titles 300 characters, summaries 2000, notes 1000; `pr_url` must be the repository's own PR address
+(`https://github.com/<repo>/pull/<number>`), and a resume command must match `resume_pattern` (by default `cd <folder>
+&& claude --resume <id>` or `codex resume <id>`), because the page offers it to copy into a terminal. `auth: open` lets anyone who can reach it change the queue, for a private
 network that already decides who that is.
 
 **Switching from another server** (an older version, or a queue you're replacing): run `deploy-queue compare --with
@@ -148,6 +160,9 @@ What changes for agents:
   from `plugin:deploy-queue@<node>`. The `wait` tool waits for it too.
 - **CI within seconds.** Each GitHub event on the CI channel about a queued PR (a job's status, a check run, the PR
   merging) reads that PR again at once; the poll every `timing.poll` stays as the fallback.
+- **Lease and CI events** only say "this entry's session is alive" and "read this PR again": GitHub stays the truth
+  for phases. Give `publish` on the lease channel to the leases plugin alone in the access policy, so nobody else can
+  keep an entry alive.
 - **Announcements are events** on the announce channel, for the Matrix plugin or any other subscriber; Slack still
   works as well.
 - **Its health** is the plugin's status: GitHub unread for 10 minutes, or a channel it can't subscribe to, turns the

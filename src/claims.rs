@@ -204,6 +204,21 @@ impl NewClaim {
                 return Err(QueueError::Invalid(format!("{name} is required")));
             }
         }
+        for (name, value, max) in [
+            ("purpose", &self.purpose, 500),
+            ("person", &self.person, 100),
+            ("agent", &self.agent, 100),
+            ("host", &self.host, 100),
+        ] {
+            queue::capped(name, value, max)?;
+        }
+        let resume = self.resume.trim();
+        if !resume.is_empty() && !current().resume_pattern.is_match(resume) {
+            return Err(QueueError::Invalid("resume doesn't look like a command that resumes a session".into()));
+        }
+        if components.len() > 20 {
+            return Err(QueueError::Invalid("at most 20 components in one claim".into()));
+        }
         Ok(components.into_iter().collect())
     }
 }

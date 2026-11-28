@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::auth;
 use crate::claims::{self, Claim, ClaimState};
-use crate::config::Auth;
+use crate::config::{Auth, Writes};
 use crate::page;
 use crate::pause::{self, Pause};
 use crate::queue::{self, Entry, Move, Outcome, QaResult, QueueError, Section};
@@ -55,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/claims/{id}/apply", post(api_claim_apply))
         .route("/api/claims/{id}/applied", post(api_claim_applied))
         .route("/api/claims/{id}/release", post(api_claim_release))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
 }
@@ -85,12 +86,97 @@ pub async fn internal(state: &AppState, caller: &str, method: Method, path: &str
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
+/// What only an entry's owner may do to it.
+const OWNERS_ONLY: &[&str] = &["take", "status", "qa", "release", "leave", "deploy"];
+/// Requests whose `actor` is who did it: the authenticated client replaces whatever the body says.
+const ACTOR_FROM_CLIENT: &[&str] = &["hold", "move", "resume", "pause", "unpause", "release"];
+
+/// The rules every change follows, whichever way it came in (the tool, a token, the page):
+/// - only the session that joined an entry through Fleetlayer may take, report, release or leave for it;
+/// - the person or client recorded as having done something is the authenticated one, never the body's word;
+/// - a change must be JSON, and a browser's request must come from the page itself (no cross-site forms).
+async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if matches!(*request.method(), Method::GET | Method::HEAD) {
+        return next.run(request).await;
+    }
+    let client = request.extensions().get::<Client>().map(|c| c.0.clone());
+    let internal = client.as_deref().is_some_and(|c| c.starts_with(SESSION));
+    if !internal {
+        let json = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/json"));
+        if !json {
+            return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Changes are JSON: Content-Type: application/json");
+        }
+        if let Some(origin) = request.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            let host = request.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+            let origin_host = origin.split("://").nth(1).unwrap_or("");
+            if origin_host != host {
+                return refuse(StatusCode::FORBIDDEN, "A change from another site's page is refused");
+            }
+        }
+    }
+    let path = request.uri().path().to_string();
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let op = match parts.as_slice() {
+        ["api", "entries", id, op] => {
+            if OWNERS_ONLY.contains(op) {
+                let Ok(id) = id.parse::<i64>() else { return next.run(request).await };
+                let owner = queue::get(&state.db(), id).ok().and_then(|e| e.owner.map(|o| (e.pr_number, o)));
+                if let Some((pr, owner)) = owner {
+                    if client.as_deref() != Some(format!("{SESSION}{owner}").as_str()) {
+                        return refuse(
+                            StatusCode::FORBIDDEN,
+                            &format!("PR #{pr} joined as {owner}: only that session acts for it"),
+                        );
+                    }
+                }
+            }
+            op.to_string()
+        }
+        ["api", "claims", _, op] => op.to_string(),
+        ["api", op] => op.to_string(),
+        _ => String::new(),
+    };
+    // Who did it is the client that's signed in or holds the token, whatever the body says
+    let Some(client) = client.filter(|_| ACTOR_FROM_CLIENT.contains(&op.as_str())) else {
+        return next.run(request).await;
+    };
+    let actor =
+        [SESSION, "person ", "token "].iter().find_map(|p| client.strip_prefix(p)).unwrap_or(&client).to_string();
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 64 << 10).await else {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "The request is too long");
+    };
+    let mut value: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    if let Some(o) = value.as_object_mut() {
+        o.insert("actor".into(), json!(actor));
+    }
+    next.run(Request::from_parts(parts, axum::body::Body::from(value.to_string()))).await
+}
+
+fn refuse(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
 /// Every request that changes the queue needs a token (or a signed-in person) when `server.auth` is `tokens`. Reads
 /// don't: anyone who can reach the server can see the queue.
 async fn authorize(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     // Reads, and the shared tool's requests (already named by the control plane)
     if matches!(*request.method(), Method::GET | Method::HEAD) || request.extensions().get::<Client>().is_some() {
         return next.run(request).await;
+    }
+    match state.config().server.writes {
+        Writes::All => {}
+        Writes::People if matches!(state.config().server.auth, Auth::Tokens { user_header: Some(_) }) => {}
+        Writes::People | Writes::None => {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "This queue takes changes through Fleetlayer's deploy-queue tool, not over HTTP",
+            )
+        }
     }
     let Auth::Tokens { user_header } = &state.config().server.auth else {
         return next.run(request).await;
@@ -101,6 +187,8 @@ async fn authorize(State(state): State<AppState>, mut request: Request, next: Ne
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_owned);
+    // With writes: people, only the person a signing-in proxy names may change it here, never a token
+    let bearer = bearer.filter(|_| state.config().server.writes == Writes::All);
     let client = match bearer {
         Some(token) => match auth::check(&state.db(), &token, now()) {
             Ok(Some(name)) => Some(format!("token {name}")),
@@ -308,14 +396,25 @@ async fn api_watch(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Query(q): Query<WatchQuery>,
+    client: Option<axum::Extension<Client>>,
 ) -> ApiResult<Json<WatchResponse>> {
+    // An entry a session owns is kept alive by that session (its lease, or its own watch), never by someone else's
+    let keeps_alive = {
+        let entry = queue::get(&state.db(), id)?;
+        match &entry.owner {
+            None => true,
+            Some(owner) => client.as_ref().is_some_and(|c| c.0 .0 == format!("{SESSION}{owner}")),
+        }
+    };
     let deadline = Instant::now() + poll_duration(q.timeout);
     let mut rx = state.subscribe();
     loop {
         rx.borrow_and_update();
         let (entry, turn, paused) = {
             let db = state.db();
-            queue::touch(&db, id, now())?;
+            if keeps_alive {
+                queue::touch(&db, id, now())?;
+            }
             let entry = queue::get(&db, id)?;
             let paused = pause::get(&db)?;
             let turn = paused.is_none() && queue::is_turn(&db, &entry)?;

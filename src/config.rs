@@ -49,6 +49,8 @@ pub struct Config {
     pub cli: String,
     /// One line under the page: where the instructions for agents live.
     pub footer: String,
+    /// What an entry's resume command must look like (the page offers it to copy into a terminal).
+    pub resume_pattern: regex::Regex,
     pub server: Server,
     /// How it runs as a Fleetlayer plugin (`deploy-queue plugin`).
     pub fleetlayer: Fleetlayer,
@@ -163,6 +165,19 @@ pub struct Server {
     pub database: PathBuf,
     /// Who may change the queue over HTTP.
     pub auth: Auth,
+    /// Which changes the HTTP API takes at all. In plugin mode, `people` (the page's signed-in people only) or `none`
+    /// keeps every agent on the shared tool, where the access policy decides each call.
+    pub writes: Writes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writes {
+    /// Tokens' clients and signed-in people (or anyone, with auth: open).
+    All,
+    /// Only the people a signing-in proxy names (`auth: tokens` with `user_header`); tokens can't change anything.
+    People,
+    /// None: reads only.
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +212,7 @@ struct Raw {
     cli: String,
     #[serde(default)]
     footer: String,
+    resume_pattern: Option<String>,
     #[serde(default)]
     server: RawServer,
     #[serde(default)]
@@ -303,7 +319,11 @@ struct RawServer {
     database: Option<PathBuf>,
     auth: Option<String>,
     user_header: Option<String>,
+    writes: Option<String>,
 }
+
+/// `cd ~/code/app && claude --resume 49c034c6-…`, `codex resume …`: a folder, then a harness resuming a session ID.
+const DEFAULT_RESUME: &str = r"(cd [A-Za-z0-9_./~ -]{1,200} && )?(claude --resume|codex resume) [A-Za-z0-9_-]{1,80}";
 
 fn default_title() -> String {
     "Deploy queue".into()
@@ -487,13 +507,31 @@ impl Config {
                 Auth::Open
             }
         };
+        let writes = match raw.server.writes.as_deref().unwrap_or("all") {
+            "all" => Writes::All,
+            "people" => Writes::People,
+            "none" => Writes::None,
+            other => {
+                problems.push(format!("server: writes is all, people or none, not {other:?}"));
+                Writes::All
+            }
+        };
+        if writes == Writes::People && !matches!(auth, Auth::Tokens { user_header: Some(_) }) {
+            problems.push("server: writes: people needs auth: tokens with a user_header".into());
+        }
         let database = raw.server.database.unwrap_or_else(|| "deploy-queue.sqlite3".into());
         let server = Server {
             listen: raw.server.listen.unwrap_or_else(|| "127.0.0.1:8080".into()),
             database: if database.is_absolute() { database } else { base.join(database) },
             auth,
+            writes,
         };
 
+        let resume_pattern = raw.resume_pattern.as_deref().unwrap_or(DEFAULT_RESUME);
+        let resume_pattern = regex::Regex::new(&format!("^(?:{resume_pattern})$")).unwrap_or_else(|e| {
+            problems.push(format!("resume_pattern: {e}"));
+            regex::Regex::new(&format!("^(?:{DEFAULT_RESUME})$")).expect("the default pattern")
+        });
         let f = raw.fleetlayer;
         let socket = f.socket.unwrap_or_else(|| "deploy-queue.sock".into());
         let fleetlayer = Fleetlayer {
@@ -521,6 +559,7 @@ impl Config {
             slack,
             cli: raw.cli,
             footer: raw.footer,
+            resume_pattern,
             server,
             fleetlayer,
         })
