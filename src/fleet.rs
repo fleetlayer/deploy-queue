@@ -277,9 +277,9 @@ async fn tell_turn(inner: &Inner) {
     }
     let Some(peer) = inner.peer.get() else { return };
     let text = format!(
-        "Deploy queue: it's PR #{}'s turn. {} is free and it's first in line. Rebase, wait for green CI, then take {} \
-         (deploy-queue take {}).",
-        entry.pr_number, inner.config.holds, inner.config.holds, entry.pr_number
+        "Deploy queue: it's PR #{}'s turn: {} is free and it's first in line. Rebase, wait for green CI, then take {} \
+         (`{} take {}`).",
+        entry.pr_number, inner.config.holds, inner.config.holds, inner.config.cli, entry.pr_number
     );
     match peer.request::<_, Value>(methods::MESSAGE_SEND, &json!({"to": owner, "text": text})).await {
         Ok(_) => *inner.told_turn.lock().expect("lock") = Some(entry.id),
