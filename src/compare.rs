@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 
@@ -31,6 +32,18 @@ struct Findings {
 }
 
 type Shared = Arc<Mutex<Findings>>;
+
+/// Healthy while it compares: a round finished in the last 5 minutes (or it started less than 5 minutes ago). A
+/// comparison that can't read the other server or GitHub fails it.
+async fn up(State(f): State<Shared>) -> (StatusCode, &'static str) {
+    let f = f.lock().expect("findings lock");
+    let last = f.last_round_at.unwrap_or(f.started_at);
+    if now() - last < 300 {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "no comparison has finished for 5 minutes")
+    }
+}
 
 async fn findings(State(f): State<Shared>) -> Json<Value> {
     let f = f.lock().expect("findings lock");
@@ -81,7 +94,7 @@ pub fn holder_difference(config: &Config, other: &Value, pr: &pipeline::PrState)
 
 pub async fn run(config: &Config, github: &GitHub, other: &str) -> Result<(), Box<dyn std::error::Error>> {
     let shared: Shared = Arc::new(Mutex::new(Findings { started_at: now(), ..Default::default() }));
-    let app = Router::new().route("/", get(findings)).route("/up", get(|| async { "ok" })).with_state(shared.clone());
+    let app = Router::new().route("/", get(findings)).route("/up", get(up)).with_state(shared.clone());
     let listener = tokio::net::TcpListener::bind(&config.server.listen).await?;
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
