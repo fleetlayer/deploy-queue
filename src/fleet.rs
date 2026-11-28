@@ -376,7 +376,11 @@ pub async fn call(state: &AppState, op: &str, caller: &str, mut args: Value) -> 
             api(s, v)
         }
         "take" | "status" | "qa" | "release" | "leave" | "deploy" | "hold" | "resume" | "move" | "wait" => {
-            let pr = args["pr"].as_i64().ok_or("give the PR's number (pr)")?;
+            // A number, or a string of one (`fleetlayer tools call … take pr=1093` sends strings)
+            let pr = args["pr"]
+                .as_i64()
+                .or_else(|| args["pr"].as_str().and_then(|s| s.trim().trim_start_matches('#').parse().ok()))
+                .ok_or("give the PR's number (pr)")?;
             let entry = queue::active_for_pr(&state.db(), pr)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("PR #{pr} isn't in the queue"))?;

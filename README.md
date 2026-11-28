@@ -137,7 +137,7 @@ kinds:
 What changes for agents:
 
 - **Who's who comes from Fleetlayer.** An agent calls the `deploy-queue` tool (`fleetlayer tools call
-  deploy-queue@<node> join --args '{...}'`), and the caller is the session the control plane recorded, never what the
+  deploy-queue@<node> join --params '{...}'`), and the caller is the session the control plane recorded, never what the
   agent says. That session owns the entry: only it may take, report, release or leave for it. Hold, put back,
   reorder and pause are tools of their own, so the access policy can keep them to people's requests
   (`tool:deploy-queue/hold@<node>`).
