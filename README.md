@@ -74,6 +74,13 @@ private network or behind sign-in. Set `user_header` only when nothing but that 
 reaches it directly could send the header. `auth: open` lets anyone who can reach it change the queue, for a private
 network that already decides who that is.
 
+**Switching from another server** (an older version, or a queue you're replacing): run `deploy-queue compare --with
+http://old-server:8080` beside it for a day of real deploys. It reads the other server's `/api/queue` and GitHub, works
+out the holder's phase and each entry's CI the way this version would, and serves what differed as JSON at `/` on
+`server.listen`. It changes nothing. A difference that shows once can be timing (the two read GitHub seconds apart);
+one that stays is real. A database from the earlier server opens and migrates in place, so switching is stopping the
+old server, taking a copy of its database, and starting this one on it.
+
 **Its state** is one SQLite database (`server.database`): copy it to move the queue. Run one server per database. A
 restart gives every entry a fresh window for its client to reconnect, so nothing expires because of a deploy.
 

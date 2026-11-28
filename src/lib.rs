@@ -7,6 +7,7 @@ pub mod queue;
 
 pub mod auth;
 pub mod claims;
+pub mod compare;
 pub mod config;
 pub mod github;
 pub mod glob;

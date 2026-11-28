@@ -33,6 +33,13 @@ enum Command {
     Serve,
     /// Check the settings file and list every problem
     Check,
+    /// Run beside another deploy queue server and report where this version would show a different phase or CI
+    /// (reads that server's /api/queue and GitHub; changes nothing)
+    Compare {
+        /// The other server's address, e.g. http://deploy-queue-old:8080
+        #[arg(long)]
+        with: String,
+    },
     /// Tokens for clients that change the queue over HTTP (server.auth: tokens)
     Token {
         #[command(subcommand)]
@@ -95,6 +102,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::Serve => serve(config).await,
+        Command::Compare { with } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+                .init();
+            let config = config.install();
+            let github = config
+                .github
+                .as_ref()
+                .and_then(|g| g.token.clone().map(|token| GitHub::new(token, g.repo.clone())))
+                .ok_or("compare reads GitHub: set github in the settings, with a token")?;
+            deploy_queue::compare::run(&config, &github, &with).await
+        }
     }
 }
 
