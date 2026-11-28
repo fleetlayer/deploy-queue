@@ -111,9 +111,16 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
             return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Changes are JSON: Content-Type: application/json");
         }
         if let Some(origin) = request.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            let host = request.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-            let origin_host = origin.split("://").nth(1).unwrap_or("");
-            if origin_host != host {
+            // The page's own address: server.public_url when a proxy in front rewrites Host, else the Host asked for
+            let ours = match &state.config().server.public_url {
+                Some(url) => url.trim_end_matches('/').to_string(),
+                None => {
+                    let host = request.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+                    let scheme = origin.split("://").next().unwrap_or("https");
+                    format!("{scheme}://{host}")
+                }
+            };
+            if !origin.eq_ignore_ascii_case(&ours) {
                 return refuse(StatusCode::FORBIDDEN, "A change from another site's page is refused");
             }
         }
@@ -136,7 +143,21 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
             }
             op.to_string()
         }
-        ["api", "claims", _, op] => op.to_string(),
+        ["api", "claims", id, op] => {
+            // A claim is changed only by the client that made it; a signed-in person may release it for them
+            let Ok(id) = id.parse::<i64>() else { return next.run(request).await };
+            let maker = claims::get(&state.db(), id).ok().and_then(|c| c.client);
+            if let Some(maker) = maker {
+                let person_releasing = *op == "release" && client.as_deref().is_some_and(|c| c.starts_with("person "));
+                if client.as_deref() != Some(maker.as_str()) && !person_releasing {
+                    return refuse(
+                        StatusCode::FORBIDDEN,
+                        &format!("Claim {id} is {maker}'s: only it changes the claim"),
+                    );
+                }
+            }
+            op.to_string()
+        }
         ["api", op] => op.to_string(),
         _ => String::new(),
     };
@@ -164,8 +185,25 @@ fn refuse(status: StatusCode, message: &str) -> Response {
 /// Every request that changes the queue needs a token (or a signed-in person) when `server.auth` is `tokens`. Reads
 /// don't: anyone who can reach the server can see the queue.
 async fn authorize(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
-    // Reads, and the shared tool's requests (already named by the control plane)
-    if matches!(*request.method(), Method::GET | Method::HEAD) || request.extensions().get::<Client>().is_some() {
+    // The shared tool's requests are already named by the control plane
+    if request.extensions().get::<Client>().is_some() {
+        return next.run(request).await;
+    }
+    // Reads need nothing, but one that carries a client's token is that client's (a claim's watch keeps it alive)
+    if matches!(*request.method(), Method::GET | Method::HEAD) {
+        if let Auth::Tokens { .. } = state.config().server.auth {
+            let token = request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_owned);
+            if let Some(token) = token {
+                if let Ok(Some(name)) = auth::check(&state.db(), &token, now()) {
+                    request.extensions_mut().insert(Client(format!("token {name}")));
+                }
+            }
+        }
         return next.run(request).await;
     }
     match state.config().server.writes {
@@ -747,8 +785,10 @@ async fn api_claims(State(state): State<AppState>) -> ApiResult<Json<ClaimsRespo
 async fn api_claim(
     State(state): State<AppState>,
     ip: ClientIp,
-    Json(new): Json<claims::NewClaim>,
+    client: Option<axum::Extension<Client>>,
+    Json(mut new): Json<claims::NewClaim>,
 ) -> ApiResult<Response> {
+    new.client = client.map(|c| c.0 .0.clone());
     let claim = claims::request(&mut state.db(), &new, now())?;
     tracing::info!(
         claim = claim.id,
@@ -796,14 +836,22 @@ async fn api_claim_watch(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Query(q): Query<ClaimWatchQuery>,
+    client: Option<axum::Extension<Client>>,
 ) -> ApiResult<Json<ClaimWatchResponse>> {
+    // Only the client that made a claim keeps it alive
+    let keeps_alive = match claims::get(&state.db(), id)?.client {
+        None => true,
+        Some(maker) => client.as_ref().is_some_and(|c| c.0 .0 == maker),
+    };
     let deadline = Instant::now() + poll_duration(q.timeout);
     let mut rx = state.subscribe();
     loop {
         rx.borrow_and_update();
         let response = {
             let db = state.db();
-            claims::touch(&db, id, now())?;
+            if keeps_alive {
+                claims::touch(&db, id, now())?;
+            }
             let claim = claims::get(&db, id)?;
             let waiting_for =
                 if claim.state == ClaimState::Waiting { claims::blockers(&db, &claim)? } else { Vec::new() };

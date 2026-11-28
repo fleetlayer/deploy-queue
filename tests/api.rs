@@ -1231,3 +1231,47 @@ async fn a_join_is_checked() {
         assert!(body["error"].as_str().unwrap().contains(want), "{field}: {body}");
     }
 }
+
+#[tokio::test]
+async fn a_claim_is_changed_only_by_the_client_that_made_it() {
+    let mut config = (*settings()).clone();
+    config.server.auth = Auth::Tokens { user_header: Some("remote-user".into()) };
+    let state = AppState::new(Connection::open_in_memory().unwrap(), std::sync::Arc::new(config), None, now()).unwrap();
+    let a = format!("Bearer {}", deploy_queue::auth::add(&state.db(), "a", now()).unwrap());
+    let b = format!("Bearer {}", deploy_queue::auth::add(&state.db(), "b", now()).unwrap());
+    let new = json!({"components": ["dns"], "purpose": "records", "person": "Sam", "agent": "web-1", "host": "laptop"});
+    let (status, claim) = post_with(&state, "/api/claims", new, &[("authorization", a.as_str())]).await;
+    assert_eq!(status, StatusCode::CREATED, "{claim}");
+    let id = claim["id"].as_i64().unwrap();
+    assert_eq!(claim["client"], "token a");
+    for (op, body) in
+        [("status", json!({"status": "x"})), ("apply", json!({"component": "dns"})), ("release", json!({}))]
+    {
+        let (status, body) =
+            post_with(&state, &format!("/api/claims/{id}/{op}"), body, &[("authorization", b.as_str())]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{op}: {body}");
+    }
+    let long = json!({"status": "x".repeat(501)});
+    let (status, _) =
+        post_with(&state, &format!("/api/claims/{id}/status"), long, &[("authorization", a.as_str())]).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // A signed-in person may release it for them, recorded as theirs
+    let (status, body) =
+        post_with(&state, &format!("/api/claims/{id}/release"), json!({}), &[("remote-user", "sam")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome_note"], "Released by sam");
+}
+
+#[tokio::test]
+async fn the_origin_is_compared_with_the_public_url_when_one_is_set() {
+    let mut config = (*settings()).clone();
+    config.server.public_url = Some("https://queue.example.com".into());
+    let state = AppState::new(Connection::open_in_memory().unwrap(), std::sync::Arc::new(config), None, now()).unwrap();
+    let headers = |origin: &'static str| {
+        vec![("content-type", "application/json"), ("origin", origin), ("host", "10.0.0.5:8080")]
+    };
+    let (status, _) = send_raw(&state, "/api/pause", r#"{"actor":"Sam"}"#, &headers("https://queue.example.com")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_raw(&state, "/api/unpause", r#"{"actor":"Sam"}"#, &headers("http://10.0.0.5:8080")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

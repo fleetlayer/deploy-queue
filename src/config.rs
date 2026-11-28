@@ -165,6 +165,9 @@ pub struct Server {
     pub database: PathBuf,
     /// Who may change the queue over HTTP.
     pub auth: Auth,
+    /// The page's address as browsers see it (`https://deploy-queue.example.com`), when a proxy in front rewrites the
+    /// Host header: a change from a browser must come from this origin. Without it, from the Host asked for.
+    pub public_url: Option<String>,
     /// Which changes the HTTP API takes at all. In plugin mode, `people` (the page's signed-in people only) or `none`
     /// keeps every agent on the shared tool, where the access policy decides each call.
     pub writes: Writes,
@@ -320,6 +323,7 @@ struct RawServer {
     auth: Option<String>,
     user_header: Option<String>,
     writes: Option<String>,
+    public_url: Option<String>,
 }
 
 /// `cd ~/code/app && claude --resume 49c034c6-…`, `codex resume …`: a folder, then a harness resuming a session ID.
@@ -525,6 +529,7 @@ impl Config {
             database: if database.is_absolute() { database } else { base.join(database) },
             auth,
             writes,
+            public_url: raw.server.public_url,
         };
 
         let resume_pattern = raw.resume_pattern.as_deref().unwrap_or(DEFAULT_RESUME);

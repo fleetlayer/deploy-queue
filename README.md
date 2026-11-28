@@ -72,10 +72,15 @@ Secrets never go in the settings file: only the path of a file that holds one, o
 (`user_header`). Only each token's SHA-256 is stored. Reads stay open to whoever can reach the server, so put it on a
 private network or behind sign-in. Set `user_header` only when nothing but that proxy can reach the server, and the
 proxy replaces or removes a `user_header` a client sends: otherwise anyone could send it and be anyone. A change must
-be JSON (`Content-Type: application/json`), and one from a browser must come from the page itself (its `Origin`), so
+be JSON (`Content-Type: application/json`), and one from a browser must come from the page itself (its `Origin` matches the Host asked for, or
+`server.public_url` when a proxy in front rewrites Host), so
 another site's page can't make a signed-in person's browser change the queue. `server.writes` limits what the HTTP API
 takes: `all` (the default), `people` (only the people a signing-in proxy names; tokens can't change anything) or `none`.
 On Fleetlayer, `people` or `none` keeps every agent on the shared tool, where the access policy decides each call.
+
+A claim belongs to the client that made it (its token, the signed-in person, the session): only that client may
+update, apply or release it, or keep it alive with its watch, and a signed-in person may release it for them (recorded
+as theirs).
 
 An entry that joined through Fleetlayer's tool belongs to that session, whatever way a request comes in: only it may
 take, report, release or leave for it, and only it keeps the entry alive. The person or client recorded for a change

@@ -227,7 +227,16 @@ PRAGMA user_version = 10;
 COMMIT;
 ";
 
-pub const LATEST_VERSION: i64 = 10;
+/// The client that made a claim (a token's client, a signed-in person, a session), when the server knows one: only it
+/// may change the claim.
+const SCHEMA_V11: &str = "
+BEGIN;
+ALTER TABLE claims ADD COLUMN client TEXT;
+PRAGMA user_version = 11;
+COMMIT;
+";
+
+pub const LATEST_VERSION: i64 = 11;
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -263,6 +272,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 10 {
         conn.execute_batch(SCHEMA_V10)?;
+    }
+    if version < 11 {
+        conn.execute_batch(SCHEMA_V11)?;
     }
     Ok(())
 }

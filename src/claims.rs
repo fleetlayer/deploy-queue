@@ -67,6 +67,9 @@ pub struct Claim {
     pub outcome_note: Option<String>,
     /// The last time a client for this claim was connected.
     pub last_seen_at: i64,
+    /// Who made it, when the server knew (`token laptop`, `person sam`, `session web-1@laptop`): only that client may
+    /// change it, and a signed-in person may release it for them.
+    pub client: Option<String>,
 }
 
 impl Claim {
@@ -81,7 +84,7 @@ impl Claim {
 }
 
 const COLUMNS: &str = "id, components, purpose, person, agent, host, resume, state, status, status_at, applying, \
-                       applying_at, joined_at, held_at, finished_at, outcome, outcome_note, last_seen_at";
+                       applying_at, joined_at, held_at, finished_at, outcome, outcome_note, last_seen_at, client";
 
 fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
     let components: String = r.get(1)?;
@@ -104,6 +107,7 @@ fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
         outcome: r.get(15)?,
         outcome_note: r.get(16)?,
         last_seen_at: r.get(17)?,
+        client: r.get(18)?,
     })
 }
 
@@ -168,6 +172,9 @@ pub struct NewClaim {
     pub host: String,
     #[serde(default)]
     pub resume: String,
+    /// Set by the server from the request's authentication, never from its body.
+    #[serde(skip)]
+    pub client: Option<String>,
 }
 
 fn valid_component(component: &str) -> bool {
@@ -230,7 +237,7 @@ pub fn request(conn: &mut Connection, new: &NewClaim, now: i64) -> Result<Claim>
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO claims (components, purpose, person, agent, host, resume, state, status, status_at, joined_at, \
-         last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', '', ?7, ?7, ?7)",
+         last_seen_at, client) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', '', ?7, ?7, ?7, ?8)",
         params![
             components.join(" "),
             new.purpose.trim(),
@@ -238,7 +245,8 @@ pub fn request(conn: &mut Connection, new: &NewClaim, now: i64) -> Result<Claim>
             new.agent.trim(),
             new.host.trim(),
             new.resume.trim(),
-            now
+            now,
+            new.client
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -287,6 +295,7 @@ fn active(conn: &Connection, id: i64) -> Result<Claim> {
 
 /// Updates the claim's note.
 pub fn set_status(conn: &Connection, id: i64, status: &str, now: i64) -> Result<Claim> {
+    queue::capped("status", status, 500)?;
     active(conn, id)?;
     conn.execute(
         "UPDATE claims SET status = ?1, status_at = ?2, last_seen_at = ?2 WHERE id = ?3",
@@ -351,6 +360,9 @@ pub fn finish_apply(conn: &Connection, id: i64, now: i64) -> Result<Claim> {
 /// Ends a claim, held or waiting: its session is done, or a person releases it for an owner who is away. Returns it
 /// and the claims it let in.
 pub fn release(conn: &mut Connection, id: i64, actor: Option<&str>, now: i64) -> Result<(Claim, Vec<Claim>)> {
+    if let Some(actor) = actor {
+        queue::capped("actor", actor, 200)?;
+    }
     let tx = conn.transaction()?;
     active(&tx, id)?;
     let note = actor.map(str::trim).filter(|a| !a.is_empty()).map(|a| format!("Released by {a}"));
