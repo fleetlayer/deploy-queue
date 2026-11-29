@@ -8,8 +8,8 @@ step its deploy is on, who's next, whose CI is red, what shipped today.
 It also keeps **claims** on shared infrastructure (Terraform modules, say), so two sessions don't plan and apply over
 each other, and an apply and a deploy on the same environment wait for each other.
 
-Deploy Queue is built on [Fleetlayer](https://fleetlayer.ai), and runs on its own too. It's source-available under the
-[Functional Source License](LICENSE) (FSL-1.1-ALv2), which becomes Apache 2.0 two years after each release.
+Deploy Queue is built on [Fleetlayer](https://fleetlayer.ai), and runs on its own too. It's open source under the
+[Apache License 2.0](LICENSE).
 
 ## How it works
 

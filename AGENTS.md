@@ -1,6 +1,6 @@
 # Deploy Queue: rules for AI agents
 
-Read `README.md` first. This repository is public and source-available (FSL-1.1-ALv2), built in public: no private
+Read `README.md` first. This repository is public and open source (Apache-2.0), built in public: no private
 hostnames, tokens, private repository names, customer data or any one project's settings go into it. A project's own
 settings file lives in that project's private infrastructure repo.
 

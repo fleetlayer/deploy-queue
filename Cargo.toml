@@ -3,7 +3,7 @@ name = "deploy-queue"
 version = "0.1.0"
 edition = "2021"
 publish = false
-license-file = "LICENSE"
+license = "Apache-2.0"
 repository = "https://github.com/fleetlayer/deploy-queue"
 description = "Branches take turns on a shared environment, with claims on shared infrastructure and a live page. Built on Fleetlayer."
 
