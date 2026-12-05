@@ -15,6 +15,17 @@ settings file lives in that project's private infrastructure repo.
 - Agents' CLIs depend on the HTTP API. Keep changes backwards compatible, or say in the release notes what changed.
 - A failed announcement is logged and never fails the request. A failed GitHub read leaves the entry as it was.
 - Tokens: only their SHA-256 is stored (`src/auth.rs`). Never log a token or a request's `Authorization` header.
-- Builds and tests run on a build server, never on a laptop or a small agents VM: `scripts/on-dev clippy|test|fmt`
-  (the host goes in `.dev-host`, gitignored). Before every commit: `scripts/on-dev fmt`, `clippy` and `test`.
+- Builds and tests run on a build server, never on a laptop or a small agents VM: `scripts/on-dev clippy|test|format`
+  (the host goes in `.dev-host`, gitignored). Before every commit: `scripts/on-dev clippy` and `test`.
+- Run `mise install && lefthook install` once per clone. The pre-commit hook formats staged Rust files
+  (`scripts/format-rust`: local rustfmt, or the build server's over SSH), fixes typos and scans for secrets, and stages
+  its fixes. CI never fails on formatting: don't add a `fmt --check` gate.
+- `scripts/lint` runs what CI's Lint workflow runs, with the tools pinned in `mise.toml` (each release at least 7 days
+  old): actionlint and zizmor (workflows; every action pinned to a commit SHA, `pinact run` pins a new one), typos,
+  Betterleaks (secrets, the whole history), ShellCheck, hadolint, cargo-deny (advisories, licences, sources). The
+  pre-push hook runs it. Each tool's exceptions are in its config at the root, each with its reason; fix what a check
+  finds rather than adding one.
+- Each image is pushed under its commit, then started (`scripts/smoke-image`), scanned (`scripts/scan-image`, Trivy:
+  fixable HIGH and CRITICAL; exceptions in `.trivyignore.yaml` expire within 6 months) and attested before `:main`
+  moves to it. Base images are pinned by digest; Dependabot proposes updates after a 7-day cooldown.
 - Every commit is signed.

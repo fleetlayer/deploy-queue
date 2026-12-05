@@ -1,0 +1,39 @@
+name: Lint
+
+# scripts/lint on every push and pull request: workflow lint and security (actionlint, zizmor), spelling (typos),
+# secrets in the whole history (Betterleaks), shell scripts (ShellCheck), the Dockerfile (hadolint), and dependencies'
+# vulnerabilities, licences and sources (cargo-deny). Tools at mise.toml's versions.
+# Daily too, so a new RustSec advisory turns main red without waiting for a push.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0   # Betterleaks scans every commit
+          persist-credentials: false
+      # cargo-deny reads the dependency graph with `cargo metadata`.
+      - run: rustup toolchain install
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          cache: false
+      - run: scripts/lint
+        env:
+          # zizmor's online audits (known-vulnerable actions, impostor commits) read GitHub's API.
+          GH_TOKEN: ${{ github.token }}

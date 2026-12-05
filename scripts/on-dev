@@ -3,9 +3,10 @@
 # folders grow to tens of GB. Each command copies the checkout there first (/opt/code/deploy-queue/checkouts/<name>, with
 # its own target/), takes a build slot, then runs cargo pinned to CPUs 0-7 under nice, inside a memory scope.
 #
-#   scripts/on-dev fmt | check [args] | clippy [args] | test [args] | build [args]
-#       cargo fmt --check; cargo check; clippy --all-targets -D warnings; cargo test; cargo build.
-#   scripts/on-dev format   run cargo fmt there and copy the formatted sources back
+#   scripts/on-dev check [args] | clippy [args] | test [args] | build [args]
+#       cargo check; clippy --all-targets -D warnings; cargo test; cargo build.
+#   scripts/on-dev format   (or fmt) run cargo fmt there and copy the formatted sources back (the git hook formats
+#       each commit's files already: lefthook.yml)
 #   scripts/on-dev lock     update Cargo.lock there (after changing dependencies) and copy it back
 #   scripts/on-dev sync     only copy the checkout there
 #   scripts/on-dev clean    delete this checkout's copy and target/ there
@@ -23,7 +24,7 @@ hosts=${FLEETLAYER_DEV_HOST:-$(grep -v '^[[:space:]]*\(#\|$\)' "$dir/.dev-host" 
 [ -n "$hosts" ] || { echo "scripts/on-dev: set FLEETLAYER_DEV_HOST or write the build host to .dev-host" >&2; exit 2; }
 
 die() { echo "scripts/on-dev: $*" >&2; exit 1; }
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 [ $# -gt 0 ] || usage
 cmd=$1; shift
 
@@ -94,12 +95,11 @@ run() {
 
 case $cmd in
   sync) sync ;;
-  fmt) sync; run cargo fmt --all --check ;;
   check) sync; run cargo check -q --locked -j 4 --workspace --all-targets "$@" ;;
   clippy) sync; run cargo clippy -q --locked -j 4 --workspace --all-targets "$@" -- -D warnings ;;
   build) sync; run cargo build -q --locked -j 8 "$@" ;;
   test) sync; run cargo test -q --locked -j 8 --workspace "$@" ;;
-  format) sync; run cargo fmt --all; rsync -a --no-owner --no-group --exclude=target --include='*/' --include='*.rs' --exclude='*' "$host:$remote/" "$dir/" ;;
+  format | fmt) sync; run cargo fmt --all; rsync -a --no-owner --no-group --exclude=target --include='*/' --include='*.rs' --exclude='*' "$host:$remote/" "$dir/" ;;
   lock) sync; run cargo update -q "$@"; rsync -a "$host:$remote/Cargo.lock" "$dir/Cargo.lock" ;;
   clean) ssh "$host" "rm -rf '$remote'" ;;
   *) die "unknown command $cmd" ;;

@@ -1,0 +1,5 @@
+# hadolint (https://github.com/hadolint/hadolint): CI's lint job and scripts/lint fail on warnings. An exception says why.
+failure-threshold: warning
+ignored:
+  - DL3008  # apt package versions: Debian and Ubuntu drop old versions from their mirrors, so a pinned build breaks
+            # within weeks; the base image is pinned by digest instead, and Trivy scans what ships

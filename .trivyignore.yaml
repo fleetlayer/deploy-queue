@@ -1,0 +1,4 @@
+# Trivy (https://trivy.dev) exceptions for scripts/scan-image, which CI runs on each image before :main moves to it.
+# Each names the package, says why it's safe, and expires within 6 months: an expired entry stops applying, so the
+# scan fails again and someone looks.
+vulnerabilities: []

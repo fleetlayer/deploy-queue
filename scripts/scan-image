@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Scan a pushed image for HIGH and CRITICAL vulnerabilities that have a fix (Trivy, at mise.toml's version), with the
+# exceptions in .trivyignore.yaml. Fails on any finding. Reads the image from its registry, so no Docker is needed.
+#
+#   scripts/scan-image ghcr.io/fleetlayer/fleetlayer-push@sha256:…
+set -euo pipefail
+[ $# -ge 1 ] || { echo "usage: scripts/scan-image <image reference>..." >&2; exit 2; }
+cd "$(git rev-parse --show-toplevel)"
+if command -v mise > /dev/null; then eval "$(mise env -s bash)"; fi
+for image in "$@"; do
+  trivy image --quiet --image-src remote --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL \
+    --ignorefile .trivyignore.yaml --exit-code 1 "$image"
+done

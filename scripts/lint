@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Every lint CI's Lint workflow runs, in one command: the same tools at the same versions (mise.toml).
+#
+#   scripts/lint          all of them
+#   scripts/lint <name>…  only those: actions, zizmor, typos, secrets, shell, docker, deny
+#
+# Formatting is not a lint: the git hook formats staged files (lefthook.yml), and nothing fails on it.
+# cargo-deny needs cargo; where there's none (the small agents VM) it's skipped with a note, and CI runs it.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+if command -v mise > /dev/null; then eval "$(mise env -s bash)"; mise install --quiet; fi
+
+# Every tracked shell script: *.sh, and files without an extension whose first line names a shell. gradlew is
+# Gradle's own generated wrapper.
+shell_scripts() {
+  git ls-files -z | while IFS= read -r -d '' f; do
+    case $f in
+      */gradlew) ;;
+      *.sh) printf '%s\n' "$f" ;;
+      */*.* | *.*) ;;
+      *) [ -f "$f" ] && head -n1 "$f" | grep -qE '^#!.*\b(ba|da|k)?sh\b' && printf '%s\n' "$f" ;;
+    esac
+  done
+}
+
+run_actions() { actionlint; }
+run_zizmor() { zizmor --quiet .; }
+run_typos() { typos; }
+# The whole history: a secret removed in a later commit is still public.
+run_secrets() { betterleaks git --no-banner --redact .; }
+run_shell() { shell_scripts | xargs -d '\n' shellcheck --severity warning; }
+run_docker() { git ls-files -z '*Dockerfile*' | xargs -0 hadolint; }
+run_deny() {
+  if ! command -v cargo > /dev/null; then
+    echo "lint: no cargo here, so cargo-deny is skipped (CI runs it)" >&2
+    return 0
+  fi
+  cargo deny --log-level warn check --hide-inclusion-graph
+}
+
+all=(actions zizmor typos secrets shell docker deny)
+[ $# -gt 0 ] || set -- "${all[@]}"
+failed=()
+for name in "$@"; do
+  case " ${all[*]} " in *" $name "*) ;; *) echo "lint: no check named $name (${all[*]})" >&2; exit 2 ;; esac
+  echo "── $name" >&2
+  "run_$name" || failed+=("$name")
+done
+if [ ${#failed[@]} -gt 0 ]; then
+  echo "lint: failed: ${failed[*]}" >&2
+  exit 1
+fi
+echo "lint: all passed" >&2

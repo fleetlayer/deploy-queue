@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Format the Rust files named (the git hook passes the staged ones; lefthook.yml), in place, with rustfmt.toml's
+# settings and each file's crate edition. Uses this machine's rustfmt when there is one (rustup: the version
+# rust-toolchain.toml pins). Without one (the small agents VM), each file goes through rustfmt on the build server
+# over one SSH connection, reading stdin, so nothing is copied and no build slot is taken: the host is
+# $FLEETLAYER_DEV_HOST or the first host line of .dev-host (scripts/on-dev). Without either, it says so and leaves
+# the files as they are: formatting never blocks a commit, and nothing in CI checks it.
+set -euo pipefail
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+[ $# -gt 0 ] || exit 0
+
+toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+
+# A file's rustfmt settings, from the nearest rustfmt.toml (the forked sync crates keep their own), as --config.
+config_of() {
+  local dir
+  dir=$(dirname "$1")
+  while [ ! -f "$dir/rustfmt.toml" ] && [ "$dir" != . ]; do dir=$(dirname "$dir"); done
+  grep -E '^[a-z_]+ *= *' "$dir/rustfmt.toml" | sed 's/ *= */=/; s/"//g' | paste -sd, -
+}
+
+# A file's edition: its package's `edition = "…"`, else the workspace's (Cargo.toml at the root).
+edition_of() {
+  local dir manifest
+  dir=$(dirname "$1")
+  while :; do
+    manifest="$dir/Cargo.toml"
+    if [ -f "$manifest" ] && grep -qE '^edition = "' "$manifest"; then
+      sed -n 's/^edition = "\(.*\)"/\1/p' "$manifest" | head -1
+      return
+    fi
+    [ "$dir" = . ] && break
+    dir=$(dirname "$dir")
+  done
+  echo 2024
+}
+
+files=()
+for f in "$@"; do [ -f "$f" ] && files+=("$f"); done
+[ ${#files[@]} -gt 0 ] || exit 0
+
+if command -v rustfmt > /dev/null; then
+  for f in "${files[@]}"; do
+    rustfmt --edition "$(edition_of "$f")" --config "$(config_of "$f")" "$f"
+  done
+  exit 0
+fi
+
+host=${FLEETLAYER_DEV_HOST:-}
+if [ -z "$host" ] && [ -f .dev-host ]; then
+  host=$(grep -vE '^\s*(#|$|pool\b)' .dev-host | head -1 | awk '{print $1}')
+fi
+if [ -z "$host" ]; then
+  echo "format-rust: no rustfmt here and no build server (.dev-host), so ${#files[@]} file(s) stay unformatted" >&2
+  exit 0
+fi
+
+# One connection: each file's edition, settings and length, then its bytes; back come the formatted bytes in the same order.
+# A file rustfmt can't parse comes back unchanged, and the error is shown.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+{
+  for f in "${files[@]}"; do
+    printf '%s %s %s\n' "$(edition_of "$f")" "$(config_of "$f")" "$(wc -c < "$f")"
+    cat "$f"
+  done
+} | ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "
+  cd /tmp && i=0
+  while read -r edition config size; do
+    head -c \"\$size\" > /tmp/format-rust.\$\$.in
+    if ~/.cargo/bin/rustfmt +$toolchain --edition \"\$edition\" --config \"\$config\" < /tmp/format-rust.\$\$.in > /tmp/format-rust.\$\$.out; then
+      out=/tmp/format-rust.\$\$.out
+    else
+      out=/tmp/format-rust.\$\$.in
+    fi
+    printf '%s\n' \"\$(wc -c < \$out)\"; cat \$out
+  done
+  rm -f /tmp/format-rust.\$\$.in /tmp/format-rust.\$\$.out
+" > "$work/out" || { echo "format-rust: the build server's rustfmt didn't answer; files left as they are" >&2; exit 0; }
+
+exec 3< "$work/out"
+for f in "${files[@]}"; do
+  read -r size <&3
+  head -c "$size" <&3 > "$work/file"
+  cmp -s "$work/file" "$f" || cat "$work/file" > "$f"
+done

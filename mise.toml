@@ -1,0 +1,14 @@
+# The lint tools the git hook (lefthook.yml), scripts/lint and CI's lint job run, pinned so all three use the same
+# binaries. Each version is at least 7 days old when chosen (a compromised release is usually caught within days).
+# Rust itself comes from rust-toolchain.toml, not from here.
+[tools]
+lefthook = "2.2.4"
+actionlint = "1.7.12"
+"aqua:zizmorcore/zizmor" = "1.33.1"
+typos = "1.52.2"
+"github:betterleaks/betterleaks" = "1.10.1"
+shellcheck = "0.11.0"
+hadolint = "2.15.1"
+"aqua:EmbarkStudios/cargo-deny" = "0.22.1"
+pinact = "5.0.2"
+"aqua:aquasecurity/trivy" = "0.76.2"

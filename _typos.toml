@@ -1,0 +1,4 @@
+# typos (https://github.com/crate-ci/typos): the git hook fixes what it finds in staged files (`typos -w`), and CI's
+# lint job fails on anything left. A word here is a real word in its context, not a typo: say why.
+[default.extend-words]
+ba = "ba"   # glob test strings, and "bash" spelt as a regex alternative

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Start a built image as a deployment runs it (read-only root, the example settings mounted, the database on a
+# volume, a placeholder GitHub token) and check it answers /up and serves the queue page. CI runs it on each image
+# before :main moves to it.
+#
+#   scripts/smoke-image ghcr.io/fleetlayer/deploy-queue@sha256:…
+set -euo pipefail
+image=${1:?usage: scripts/smoke-image <image>}
+cd "$(git rev-parse --show-toplevel)"
+work=$(mktemp -d)
+name=deploy-queue-smoke-$$
+cleanup() { docker rm -f "$name" > /dev/null 2>&1 || true; rm -rf "$work"; }
+trap cleanup EXIT
+mkdir "$work/config" "$work/data"
+sed 's|^  database: .*|  database: /data/deploy-queue.sqlite3|' examples/deploy-queue.yaml > "$work/config/deploy-queue.yaml"
+chmod 755 "$work/config" && chmod 644 "$work/config/deploy-queue.yaml" && chmod 777 "$work/data"
+docker run -d --name "$name" --read-only -p 127.0.0.1::8080 -e GITHUB_TOKEN=placeholder \
+  -v "$work/config:/config:ro" -v "$work/data:/data" "$image" > /dev/null
+port=$(docker port "$name" 8080/tcp | head -1 | sed 's/.*://')
+for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$port/up" > /dev/null 2>&1 && break; sleep 1; done
+if ! curl -fsS "http://127.0.0.1:$port/up" > /dev/null; then
+  echo "smoke: /up never answered; the container's log:" >&2
+  docker logs "$name" >&2
+  exit 1
+fi
+curl -fsS "http://127.0.0.1:$port/" | grep -q 'Deploy queue' || { echo "smoke: the queue page doesn't show its title" >&2; exit 1; }
+[ -s "$work/data/deploy-queue.sqlite3" ] || { echo "smoke: no database under /data" >&2; exit 1; }
+echo "smoke: $image answers /up and serves the queue"

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Run one of mise.toml's tools for the git hook (lefthook.yml): through mise when it's installed (which also installs
+# the tool at its pinned version the first time), else from PATH. Without either the step is skipped with a note,
+# since a hook must never stop a commit over a missing tool: CI's Lint workflow runs every check anyway.
+tool=$1
+if command -v mise > /dev/null 2>&1; then
+  exec mise exec -- "$@"
+elif command -v "$tool" > /dev/null 2>&1; then
+  exec "$@"
+fi
+echo "hook: $tool isn't installed (\`mise install\` installs every tool the hooks use); skipped" >&2
+exit 0

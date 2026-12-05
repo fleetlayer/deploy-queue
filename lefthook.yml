@@ -1,0 +1,26 @@
+# Git hooks (Lefthook, at mise.toml's version). Install once per clone: `mise install && lefthook install`.
+# The pre-commit hook fixes what it can in the staged files and stages the fixes (stage_fixed); CI never fails on
+# formatting. The pre-push hook runs the lints CI's Lint workflow runs (scripts/lint), so a push doesn't wait 15
+# minutes to hear about a typo. Skip a hook only when you must: `LEFTHOOK=0 git commit …`.
+pre-commit:
+  parallel: false   # the fixers rewrite the same files: one at a time
+  commands:
+    rustfmt:
+      glob: "*.rs"
+      run: scripts/format-rust {staged_files}
+      stage_fixed: true
+    typos:
+      run: scripts/hook-tool typos --write-changes --force-exclude {staged_files}
+      stage_fixed: true
+    secrets:
+      run: scripts/hook-tool betterleaks git --pre-commit --staged --no-banner --redact .
+    actionlint:
+      glob: ".github/workflows/*.{yml,yaml}"
+      run: scripts/hook-tool actionlint {staged_files}
+
+pre-push:
+  commands:
+    # No glob or file list, so it runs on every push. Secrets aren't in it: the pre-commit hook scanned each commit,
+    # and CI scans the whole history.
+    lint:
+      run: scripts/lint actions zizmor typos shell docker deny

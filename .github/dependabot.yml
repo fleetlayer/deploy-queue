@@ -1,0 +1,24 @@
+# Dependency updates, weekly and grouped: one pull request per ecosystem. Nothing is proposed until it has been
+# released for 7 days (cooldown), so a compromised release is usually caught and pulled before it reaches us.
+# The tools the hooks and the Lint workflow run are pinned in mise.toml, by hand, under the same 7-day rule.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    open-pull-requests-limit: 3
+    groups:
+      cargo: { patterns: ["*"] }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      actions: { patterns: ["*"] }
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      images: { patterns: ["*"] }
