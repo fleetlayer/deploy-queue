@@ -2,7 +2,7 @@
 //! person's CLI) has its own token, made with `deploy-queue token add <name>`. Only its SHA-256 is kept, so a copy of
 //! the database gives nobody a token. Reads stay open to whoever can reach the server.
 
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
