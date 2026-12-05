@@ -8,6 +8,10 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     open-pull-requests-limit: 3
+    # fleetlayer-plugin is a git dependency on a fleetlayer release tag. Dependabot can't pick a tag for it (it
+    # chose v0.3.15 over v0.4.27 and failed the whole update), so move it by hand with fleetlayer's releases.
+    ignore:
+      - dependency-name: fleetlayer-plugin
     groups:
       cargo: { patterns: ["*"] }
   - package-ecosystem: github-actions
