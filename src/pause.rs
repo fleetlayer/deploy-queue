@@ -1,6 +1,7 @@
 //! Pausing the whole queue, e.g. overnight. While it's paused nothing expires, nobody takes staging or starts a deploy
-//! approval, and every client's long-poll returns at once so its agent stops. When it runs again, entries whose clients
-//! haven't reconnected keep their places for the settings' `timing.resume_grace`, while their person goes back to each session.
+//! approval, and every client's long-poll returns at once (a client can keep polling to stay connected). When it runs
+//! again, entries whose clients haven't reconnected keep their places for the settings' `timing.resume_grace`, while
+//! their person goes back to each session.
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;

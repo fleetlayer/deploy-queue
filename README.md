@@ -30,7 +30,7 @@ Deploy Queue is built on [Fleetlayer](https://fleetlayer.ai), and runs on its ow
   with no client for `timing.stale_after` (5 minutes) moves to Done as expired, so a crashed session or a laptop that
   went to sleep frees staging by itself. A holder whose report (QA) passed doesn't expire: it only waits for its
   production deploys and the merge. An expired entry whose PR merges later becomes Shipped (it held staging) or Left.
-- **Pausing the queue**, e.g. overnight: every long-poll returns at once so agents stop, nothing expires, nobody takes
+- **Pausing the queue**, e.g. overnight: every long-poll returns at once (clients may keep polling to stay connected), nothing expires, nobody takes
   staging and no deploy approval starts. When it runs again, entries whose clients haven't reconnected keep their
   places for `timing.resume_grace` (an hour) while their person gets back to each session.
 - **Claims.** A session claims the components it works on (`racks/us`, `dns`) before it plans or applies them. Claims

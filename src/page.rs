@@ -156,7 +156,7 @@ fn glance(snapshot: &Snapshot, config: &Config) -> String {
         ));
     }
     if snapshot.paused.is_none() {
-        html.push_str(r#"<button type="button" class="btn quiet pause" data-action="pause" title="Overnight, say: nothing expires and agents stop until someone runs the queue again">Pause the queue</button>"#);
+        html.push_str(r#"<button type="button" class="btn quiet pause" data-action="pause" title="Overnight, say: nothing expires, and nobody takes staging or starts a deploy until someone runs the queue again">Pause the queue</button>"#);
     }
     html.push_str("</p>");
     html
@@ -300,7 +300,7 @@ struct Ctx<'a> {
 fn paused_banner(pause: &Pause) -> String {
     let note = if pause.note.is_empty() { String::new() } else { format!(": {}", esc(&pause.note)) };
     format!(
-        r#"<div class="paused"><p><b>Paused</b> by {} at {}{note}. Nothing expires, and agents have stopped until it runs again.</p><button type="button" class="btn" data-action="unpause">Run the queue</button></div>"#,
+        r#"<div class="paused"><p><b>Paused</b> by {} at {}{note}. Nothing expires, and nobody can take staging or start a deploy until it runs again.</p><button type="button" class="btn" data-action="unpause">Run the queue</button></div>"#,
         esc(&pause.by),
         time_tag(pause.at)
     )

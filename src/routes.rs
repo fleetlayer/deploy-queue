@@ -424,7 +424,7 @@ struct WatchResponse {
     entry: Entry,
     turn: bool,
     done: bool,
-    /// Set while the whole queue is paused: the poll returns at once, and the agent stops until it runs again
+    /// Set while the whole queue is paused: the poll returns at once; a client may keep its place by polling again
     paused: Option<Pause>,
 }
 
@@ -716,7 +716,7 @@ async fn api_pause(
         record_pause(&state, "pause", &paused.by, &ip);
         state.changed();
         state.notify(format!(
-            "The deploy queue is {}. Nothing expires, and agents stop until someone runs it again \
+            "The deploy queue is {}. Nothing expires, and nobody can take staging or start a deploy until someone runs it again \
              (`{} unpause`, or the page).",
             escape(&paused.describe()),
             escape(&state.config().cli)
