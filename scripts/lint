@@ -28,7 +28,8 @@ run_zizmor() { zizmor --quiet .; }
 run_typos() { typos; }
 # The whole history: a secret removed in a later commit is still public.
 run_secrets() { betterleaks git --no-banner --redact .; }
-run_shell() { shell_scripts | xargs -d '\n' shellcheck --severity warning; }
+# tr and -0, not GNU's `xargs -d`: macOS's xargs has no -d
+run_shell() { shell_scripts | tr '\n' '\0' | xargs -0 shellcheck --severity warning; }
 run_docker() { git ls-files -z '*Dockerfile*' | xargs -0 hadolint; }
 run_deny() {
   if ! command -v cargo > /dev/null; then
