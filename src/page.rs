@@ -428,6 +428,12 @@ fn connection(entry: &Entry, ctx: &Ctx) -> String {
         Some("the queue is paused, so it keeps its place".to_string())
     } else if pause::keeps_place(false, ctx.resumed_at, entry.last_seen_at, ctx.now) {
         Some(format!("it keeps its place for {} after the queue ran again", human_duration(pause::resume_grace_secs())))
+    } else if entry.section == crate::queue::Section::Waiting {
+        Some(format!(
+            "it keeps its place for {}, and its turn passes to the next entry after {} away",
+            human_duration(ctx.config.timing.waiting_stale_after_secs),
+            human_duration(ctx.config.timing.stale_after_secs)
+        ))
     } else if !entry.expires {
         let report = ctx.config.report_step().map(|(_, s)| s.label.as_str()).unwrap_or("Its report");
         Some(format!("{report} passed, so it keeps {}", ctx.config.holds))

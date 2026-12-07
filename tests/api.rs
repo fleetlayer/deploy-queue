@@ -280,7 +280,7 @@ async fn the_page_shows_a_missing_client_only_after_two_minutes() {
 
     client_seen(130);
     let (_, html) = call(&state, Method::GET, "/fragment", None).await;
-    assert!(html.as_str().unwrap().contains(">No client for 2 min; expires after 5 min<"), "{html}");
+    assert!(html.as_str().unwrap().contains(">No client for 2 min; it keeps its place for 12 h"), "{html}");
 
     let q = queue(&state).await;
     assert_eq!((q["warn_after_secs"].as_i64(), q["stale_after_secs"].as_i64()), (Some(120), Some(300)));
@@ -311,6 +311,44 @@ async fn entries_without_a_client_for_five_minutes_expire() {
 }
 
 #[tokio::test]
+async fn a_waiting_entry_without_a_client_keeps_its_place_and_is_passed_over() {
+    let state = app();
+    let first = join(&state, 1).await;
+    let second = join(&state, 2).await;
+    let later = now() + 3600;
+    {
+        let db = state.db();
+        deploy_queue::queue::touch(&db, second, later).unwrap();
+    }
+
+    // The first entry's laptop slept for an hour: nothing expires, and the turn is the second entry's
+    assert!(state.reap(later).unwrap().is_empty());
+    assert_eq!(prs(&queue(&state).await["waiting"]), vec![1, 2]);
+    {
+        let db = state.db();
+        let next = deploy_queue::queue::next_in_line(&db, later).unwrap();
+        assert_eq!(next.map(|e| e.pr_number), Some(2));
+        let entry = deploy_queue::queue::get(&db, second).unwrap();
+        assert!(deploy_queue::queue::is_turn(&db, &entry, later).unwrap());
+    }
+    let (_, html) = call(&state, Method::GET, "/fragment", None).await;
+    assert!(html.as_str().unwrap().contains("it keeps its place for 12 h"), "{html}");
+
+    // Its client is back: it's first again
+    {
+        let db = state.db();
+        deploy_queue::queue::touch(&db, first, later).unwrap();
+        let next = deploy_queue::queue::next_in_line(&db, later).unwrap();
+        assert_eq!(next.map(|e| e.pr_number), Some(1));
+    }
+
+    // Gone for longer than waiting_stale_after, it expires
+    let expired = state.reap(later + 12 * 3600 + 1).unwrap();
+    assert_eq!(expired.iter().map(|e| e.pr_number).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(expired[0].outcome_note.as_deref(), Some("No client connected for 12 h 0 min"));
+}
+
+#[tokio::test]
 async fn a_holder_whose_qa_passed_keeps_staging_without_a_client() {
     let state = app();
     let first = join(&state, 1).await;
@@ -321,8 +359,9 @@ async fn a_holder_whose_qa_passed_keeps_staging_without_a_client() {
     let q = queue(&state).await;
     assert_eq!((q["staging"]["expires"].as_bool(), q["waiting"][0]["expires"].as_bool()), (Some(false), Some(true)));
 
-    // Only the waiting entry expires
-    let expired = state.reap(now() + 1000).unwrap();
+    // Only the waiting entry expires, once it has been gone for waiting_stale_after
+    assert!(state.reap(now() + 1000).unwrap().is_empty());
+    let expired = state.reap(now() + 50_000).unwrap();
     assert_eq!(expired.iter().map(|e| e.pr_number).collect::<Vec<_>>(), vec![2]);
     assert_eq!(queue(&state).await["staging"]["pr_number"], 1);
     {
@@ -353,6 +392,12 @@ async fn an_expired_entry_whose_pr_merges_shipped_or_left() {
     let closed = join(&state, 4).await;
     post(&state, &format!("/api/entries/{held}/take"), json!({})).await;
     let t = now();
+    {
+        let db = state.db();
+        for id in [waited, open, closed] {
+            deploy_queue::queue::touch(&db, id, t - 50_000).unwrap();
+        }
+    }
     assert_eq!(state.reap(t + 301).unwrap().len(), 4);
     assert_eq!(state.expired_prs().unwrap(), vec![(held, 1), (waited, 2), (open, 3), (closed, 4)]);
 
@@ -1006,10 +1051,13 @@ async fn pausing_the_queue_ends_long_polls_keeps_every_place_and_stops_takes_and
     assert!(queue(&state).await["paused"].is_null());
     assert_eq!(post(&state, &format!("/api/entries/{second}/take"), json!({})).await.0, StatusCode::OK);
 
-    // Entries whose clients haven't reconnected keep their places for an hour, then expire as usual
+    // Entries whose clients haven't reconnected keep their places for an hour, then expire as usual: the holder at
+    // once, the waiting entry after waiting_stale_after
     assert!(state.reap(now() + 3000).unwrap().is_empty());
     let expired: Vec<i64> = state.reap(now() + 3700).unwrap().iter().map(|e| e.pr_number).collect();
-    assert_eq!(expired, vec![2, 3]);
+    assert_eq!(expired, vec![2]);
+    let expired: Vec<i64> = state.reap(now() + 50_000).unwrap().iter().map(|e| e.pr_number).collect();
+    assert_eq!(expired, vec![3]);
     let _ = third;
 }
 

@@ -63,7 +63,8 @@ claims:
 
 timing:
   warn_after: 2m
-  stale_after: 5m
+  stale_after: 5m           # the holder expires; a waiting entry is passed over until its client is back
+  waiting_stale_after: 12h  # a waiting entry expires
   poll: 30s            # the holder and the next in line; the rest of the queue is read every 5 minutes
   resume_grace: 1h
 

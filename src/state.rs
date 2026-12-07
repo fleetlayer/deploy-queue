@@ -96,11 +96,12 @@ impl AppState {
     pub fn reap(&self, now: i64) -> queue::Result<Vec<Entry>> {
         let (expired, claims, next) = {
             let mut db = self.db();
-            let expired = queue::expire_stale(&mut db, now, self.config().timing.stale_after_secs)?;
+            let timing = self.config().timing;
+            let expired = queue::expire_stale(&mut db, now, timing.stale_after_secs, timing.waiting_stale_after_secs)?;
             let claims = claims::expire_stale(&mut db, now, self.config().timing.stale_after_secs)?;
             queue::prune(&db, now)?;
             claims::prune(&db, now)?;
-            let next = queue::waiting(&db)?.into_iter().next();
+            let next = queue::next_in_line(&db, now)?;
             (expired, claims, next)
         };
         if !claims.expired.is_empty() {
@@ -241,8 +242,8 @@ impl AppState {
     /// The PR numbers of the entry that holds the environment and of the first one waiting.
     pub fn front_prs(&self) -> queue::Result<Vec<i64>> {
         let db = self.db();
-        let snapshot = queue::snapshot(&db)?;
-        Ok(snapshot.staging.iter().chain(snapshot.waiting.first()).map(|e| e.pr_number).collect())
+        let next = queue::next_in_line(&db, now())?;
+        Ok(queue::staging(&db)?.iter().chain(next.iter()).map(|e| e.pr_number).collect())
     }
 
     /// (entry id, PR number) for every entry in Staging, Waiting or On hold.
@@ -273,7 +274,7 @@ impl AppState {
                     Err(e) => tracing::error!(entry = id, error = %e, "applying GitHub's view of the PR failed"),
                 }
             }
-            (changed, events, queue::waiting(&db)?.into_iter().next())
+            (changed, events, queue::next_in_line(&db, now)?)
         };
         if changed {
             self.changed();

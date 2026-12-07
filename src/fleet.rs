@@ -7,7 +7,7 @@
 //!   report, release or leave for it. The access policy decides each tool call (`tool:deploy-queue/<tool>@<node>`).
 //! - **No keepalive loops.** An entry an owner joined stays connected while that session holds a lease of the
 //!   settings' `fleetlayer.lease_kind` with the payload `{"pr": "<number>"}`, as the leases plugin's events say. When
-//!   the session dies, its lease ends, and the entry expires after `timing.stale_after` like any other.
+//!   the session dies, its lease ends, and the entry loses its turn after `timing.stale_after` and expires like any other.
 //! - **CI events**: each GitHub webhook event on `fleetlayer.ci_channel` about a queued PR (by number or commit)
 //!   reads that PR again at once, so phases follow CI within seconds; the regular poll stays as the fallback.
 //! - **Announcements** are published as events on `fleetlayer.announce_channel`.
@@ -282,7 +282,8 @@ async fn tell_turn(inner: &Inner) {
         if snapshot.staging.is_some() || snapshot.paused.is_some() {
             None
         } else {
-            snapshot.waiting.into_iter().next()
+            let now = now();
+            snapshot.waiting.into_iter().find(|e| !queue::away(e, now))
         }
     };
     let Some(entry) = turn else {

@@ -29,10 +29,12 @@ Deploy Queue is built on [Fleetlayer](https://fleetlayer.ai), and runs on its ow
   that's merged or closed leaves, and a waiting entry's CI shows on its card.
 - **Approvals stay in your deploy tool.** The queue shows "waiting for approval", and where it happens, but approves
   nothing. A project with continuous deployment simply has no approval steps.
-- **Live clients, or the entry expires.** Each agent keeps a long-poll open while its entry is in the queue. An entry
-  with no client for `timing.stale_after` (5 minutes) moves to Done as expired, so a crashed session or a laptop that
-  went to sleep frees staging by itself. A holder whose report (QA) passed doesn't expire: it only waits for its
-  production deploys and the merge. An expired entry whose PR merges later becomes Shipped (it held staging) or Left.
+- **Live clients, or the entry gives way.** Each agent keeps a long-poll open while its entry is in the queue. A
+  holder with no client for `timing.stale_after` (5 minutes) moves to Done as expired, so a crashed session or a
+  laptop that went to sleep frees staging by itself. A waiting entry whose client has been gone that long is away: it
+  keeps its place, the turn passes to the entries behind it, and it's next again as soon as its client reconnects. It
+  expires only after `timing.waiting_stale_after` (12 hours). A holder whose report (QA) passed doesn't expire: it
+  only waits for its production deploys and the merge. An expired entry whose PR merges later becomes Shipped (it held staging) or Left.
 - **Pausing the queue**, e.g. overnight: every long-poll returns at once (clients may keep polling to stay connected), nothing expires, nobody takes
   staging and no deploy approval starts. When it runs again, entries whose clients haven't reconnected keep their
   places for `timing.resume_grace` (an hour) while their person gets back to each session.
@@ -64,7 +66,7 @@ deploy-queue token add laptop -c deploy-queue.yaml   # one token per client, pri
 | `ci` | `status_prefixes` (commit status contexts that are CI jobs), `check_runs` (also read GitHub Actions jobs), `ignore` (jobs that report success before anything happened). |
 | `github` | `repo`, and a read-only token: `token_file`, or `token_env` (default `GITHUB_TOKEN`). |
 | `claims` | `label` for the section, and `components`: patterns with `{environment}`, or an `environment` each. |
-| `timing` | `warn_after`, `stale_after`, `poll`, `resume_grace`. |
+| `timing` | `warn_after`, `stale_after`, `waiting_stale_after`, `poll`, `resume_grace`. |
 | `slack` | `channel`, and the bot's token: `token_file` or `token_env` (default `SLACK_BOT_TOKEN`). |
 | `server` | `listen`, `database`, and `auth`: `tokens` (the default) or `open`. With `user_header`, a signing-in proxy in front names the person on the page's requests. |
 
@@ -163,7 +165,7 @@ What changes for agents:
   (`tool:deploy-queue/hold@<node>`).
 - **No keepalive.** After joining, the agent takes a lease: `fleetlayer lease acquire deploy-queue --payload
   '{"pr":"1093"}' --wait`. While its session runs, the entry is connected; when the session dies, the lease ends, and
-  the entry expires after `timing.stale_after` like any other.
+  the entry loses its turn after `timing.stale_after` and expires like any other.
 - **Its turn arrives as a message.** When the environment is free and its entry is first, the session gets a message
   from `plugin:deploy-queue@<node>`. The `wait` tool waits for it too.
 - **CI within seconds.** Each GitHub event on the CI channel about a queued PR (a job's status, a check run, the PR
@@ -182,7 +184,7 @@ Entries joined over the HTTP API (clients outside the fleet) keep working beside
 
 | Method and path | Body |
 |---|---|
-| `GET /api/queue` | `version`, `warn_after_secs`, `stale_after_secs`, `staging` (the holder), `waiting`, `on_hold`, `done`, `terraform` (the claims), `paused`, `resumed_at` |
+| `GET /api/queue` | `version`, `warn_after_secs`, `stale_after_secs`, `waiting_stale_after_secs`, `staging` (the holder), `waiting`, `on_hold`, `done`, `terraform` (the claims), `paused`, `resumed_at` |
 | `POST /api/pause` | `actor`, optional `note` (why, and when it runs again) |
 | `POST /api/unpause` | `actor` |
 | `GET /api/changes` | The latest 200 changes, newest first; `?pr=1278` for one PR's |

@@ -145,8 +145,11 @@ pub struct Claims {
 pub struct Timing {
     /// The page and the CLI show a client as missing after this long.
     pub warn_after_secs: i64,
-    /// An entry or claim with no client this long expires.
+    /// A claim, or the entry holding the environment, with no client this long expires. A Waiting entry whose client
+    /// has been gone this long is away: it keeps its place, and the turn passes to the next entry until it reconnects.
     pub stale_after_secs: i64,
+    /// A Waiting entry with no client this long expires.
+    pub waiting_stale_after_secs: i64,
     /// How often active PRs are read from GitHub.
     pub poll_secs: u64,
     /// After the queue runs again, an entry whose client hasn't reconnected keeps its place this long.
@@ -303,6 +306,7 @@ struct RawComponent {
 struct RawTiming {
     warn_after: Option<String>,
     stale_after: Option<String>,
+    waiting_stale_after: Option<String>,
     poll: Option<String>,
     resume_grace: Option<String>,
 }
@@ -481,11 +485,20 @@ impl Config {
         let timing = Timing {
             warn_after_secs: dur(&raw.timing.warn_after, 120, "warn_after", &mut problems),
             stale_after_secs: dur(&raw.timing.stale_after, 300, "stale_after", &mut problems),
+            waiting_stale_after_secs: dur(
+                &raw.timing.waiting_stale_after,
+                12 * 3600,
+                "waiting_stale_after",
+                &mut problems,
+            ),
             poll_secs: dur(&raw.timing.poll, 30, "poll", &mut problems).max(5) as u64,
             resume_grace_secs: dur(&raw.timing.resume_grace, 3600, "resume_grace", &mut problems),
         };
         if timing.warn_after_secs >= timing.stale_after_secs {
             problems.push("timing: warn_after must be less than stale_after".into());
+        }
+        if timing.waiting_stale_after_secs < timing.stale_after_secs {
+            problems.push("timing: waiting_stale_after can't be less than stale_after".into());
         }
 
         let slack = match raw.slack {

@@ -575,12 +575,23 @@ pub fn snapshot(conn: &Connection) -> Result<Snapshot> {
     })
 }
 
-/// An entry's turn: Staging is empty and it's the top entry in Waiting.
-pub fn is_turn(conn: &Connection, entry: &Entry) -> Result<bool> {
+/// Whether a Waiting entry's client has been gone `timing.stale_after` (a laptop that went to sleep, say). An away
+/// entry keeps its place, and the turn passes to the entries behind it until its client reconnects.
+pub fn away(entry: &Entry, now: i64) -> bool {
+    now - entry.last_seen_at >= crate::config::current().timing.stale_after_secs
+}
+
+/// The entry whose turn comes next: the first in Waiting that isn't away.
+pub fn next_in_line(conn: &Connection, now: i64) -> Result<Option<Entry>> {
+    Ok(waiting(conn)?.into_iter().find(|e| !away(e, now)))
+}
+
+/// An entry's turn: Staging is empty and it's the first entry in Waiting that isn't away.
+pub fn is_turn(conn: &Connection, entry: &Entry, now: i64) -> Result<bool> {
     if entry.section != Section::Waiting || staging(conn)?.is_some() {
         return Ok(false);
     }
-    Ok(waiting(conn)?.first().map(|e| e.id) == Some(entry.id))
+    Ok(next_in_line(conn, now)?.map(|e| e.id) == Some(entry.id))
 }
 
 #[derive(Debug, Deserialize)]
@@ -718,7 +729,8 @@ pub fn join(conn: &mut Connection, new: &NewEntry, now: i64) -> Result<Entry> {
     Ok(entry)
 }
 
-/// Moves the top Waiting entry to Staging, when Staging is empty.
+/// Moves a Waiting entry to Staging, when Staging is empty and nothing ahead of it is still connected. Taking shows
+/// its client is there, so an entry that was away takes from its own place.
 pub fn take(conn: &mut Connection, id: i64, now: i64) -> Result<Entry> {
     let tx = conn.transaction()?;
     if let Some(pause) = pause::get(&tx)? {
@@ -734,7 +746,7 @@ pub fn take(conn: &mut Connection, id: i64, now: i64) -> Result<Entry> {
     if let Some(holder) = staging(&tx)? {
         return Err(QueueError::Conflict(format!("{} holds {}", holder.pr(), held())));
     }
-    let top = waiting(&tx)?.into_iter().next();
+    let top = waiting(&tx)?.into_iter().find(|e| e.id == id || !away(e, now));
     if let Some(top) = top.filter(|t| t.id != id) {
         return Err(QueueError::Conflict(format!("{} is ahead of {} in Waiting", top.pr(), entry.pr())));
     }
@@ -1057,10 +1069,16 @@ pub fn refresh_seen(conn: &Connection, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// Moves every entry that expires (`Entry::expires`) with no client for `stale_after` seconds to Done. Returns each
-/// with the section it was in. Nothing expires while the queue is paused, or soon after it runs again
+/// Moves every entry that expires (`Entry::expires`) to Done once it has had no client for long enough: `stale_after`
+/// seconds for the holder, `waiting_stale_after` for a Waiting entry, which only loses its turn before that (`away`).
+/// Returns each with the section it was in. Nothing expires while the queue is paused, or soon after it runs again
 /// (`pause::keeps_place`).
-pub fn expire_stale(conn: &mut Connection, now: i64, stale_after: i64) -> Result<Vec<(Section, Entry)>> {
+pub fn expire_stale(
+    conn: &mut Connection,
+    now: i64,
+    stale_after: i64,
+    waiting_stale_after: i64,
+) -> Result<Vec<(Section, Entry)>> {
     let tx = conn.transaction()?;
     let paused = pause::get(&tx)?.is_some();
     let resumed_at = pause::resumed_at(&tx)?;
@@ -1068,6 +1086,7 @@ pub fn expire_stale(conn: &mut Connection, now: i64, stale_after: i64) -> Result
         entries(&tx, "WHERE section IN ('staging', 'waiting') AND last_seen_at < ?1 ORDER BY id", [now - stale_after])?;
     let mut expired = Vec::with_capacity(stale.len());
     let stale = stale.into_iter().filter(|e| !pause::keeps_place(paused, resumed_at, e.last_seen_at, now));
+    let stale = stale.filter(|e| e.section != Section::Waiting || now - e.last_seen_at > waiting_stale_after);
     for entry in stale.filter(|e| e.expires) {
         let note = format!("No client connected for {}", human_duration(now - entry.last_seen_at));
         finish(&tx, entry.id, Outcome::Expired, Some(&note), now)?;

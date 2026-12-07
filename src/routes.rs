@@ -340,6 +340,7 @@ struct QueueResponse {
     version: u64,
     warn_after_secs: i64,
     stale_after_secs: i64,
+    waiting_stale_after_secs: i64,
     #[serde(flatten)]
     snapshot: queue::Snapshot,
 }
@@ -352,6 +353,7 @@ async fn api_queue(State(state): State<AppState>) -> ApiResult<Json<QueueRespons
         version,
         warn_after_secs: config.timing.warn_after_secs,
         stale_after_secs: config.timing.stale_after_secs,
+        waiting_stale_after_secs: config.timing.waiting_stale_after_secs,
         snapshot,
     }))
 }
@@ -455,7 +457,7 @@ async fn api_watch(
             }
             let entry = queue::get(&db, id)?;
             let paused = pause::get(&db)?;
-            let turn = paused.is_none() && queue::is_turn(&db, &entry)?;
+            let turn = paused.is_none() && queue::is_turn(&db, &entry, now())?;
             (entry, turn, paused)
         };
         let done = entry.section == Section::Done;
@@ -553,7 +555,7 @@ async fn api_release(
     let (entry, next) = {
         let db = state.db();
         let entry = queue::release(&db, id, body.outcome, body.note.as_deref(), now())?;
-        (entry, queue::waiting(&db)?.into_iter().next())
+        (entry, queue::next_in_line(&db, now())?)
     };
     tracing::info!(pr = entry.pr_number, outcome = body.outcome.as_str(), ip = %ip.0, "released staging");
     record(&state, "release", &entry, None, &ip);
@@ -628,7 +630,7 @@ async fn api_hold(
         let db = state.db();
         let held_staging = queue::get(&db, id)?.section == Section::Staging;
         let entry = queue::hold(&db, id, &body.actor, body.note.as_deref(), now())?;
-        (held_staging, entry, queue::waiting(&db)?.into_iter().next())
+        (held_staging, entry, queue::next_in_line(&db, now())?)
     };
     tracing::info!(pr = entry.pr_number, actor = %body.actor, held_staging, ip = %ip.0, "put on hold");
     record(&state, "hold", &entry, Some(body.actor.as_str()), &ip);
