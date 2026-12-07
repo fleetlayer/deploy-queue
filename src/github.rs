@@ -1,7 +1,12 @@
 //! Reads each queued PR and its head commit's CI from GitHub: commit statuses (many CI services report each job as
 //! one) and, when the settings ask, check runs (GitHub Actions jobs).
+//!
+//! Every read is conditional: it sends the ETag of the last answer for that URL (`If-None-Match`), and GitHub answers
+//! 304 when nothing changed. A 304 doesn't count against the token's hourly allowance, so a queue of idle PRs costs
+//! almost nothing to keep reading.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -18,7 +23,17 @@ pub struct GitHub {
     /// `owner/name`
     repo: String,
     api: String,
+    /// The last answer for each URL, with its ETag: what a 304 stands for.
+    answers: Arc<Mutex<HashMap<String, Answer>>>,
 }
+
+struct Answer {
+    etag: String,
+    body: String,
+}
+
+/// More URLs than this and the remembered answers start over: head commits change, so old URLs are never asked again.
+const MAX_ANSWERS: usize = 1000;
 
 /// Whether a PR is still open, and if not, how it ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +102,7 @@ impl GitHub {
             .timeout(Duration::from_secs(15))
             .build()
             .expect("building the GitHub HTTP client");
-        Self { client, token, repo, api }
+        Self { client, token, repo, api, answers: Arc::default() }
     }
 
     pub fn repo(&self) -> &str {
@@ -129,21 +144,44 @@ impl GitHub {
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
         let url = format!("{}/repos/{}/{path}", self.api, self.repo);
-        let response = self
+        let known = self.answers.lock().expect("lock").get(&url).map(|a| a.etag.clone());
+        let mut request = self
             .client
             .get(&url)
             .bearer_auth(&self.token)
             .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
-            .await
-            .map_err(|e| format!("GET {url}: {e}"))?;
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(etag) = &known {
+            request = request.header("If-None-Match", etag);
+        }
+        let response = request.send().await.map_err(|e| format!("GET {url}: {e}"))?;
         let status = response.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            // Unchanged since the answer we kept. If that answer has gone meanwhile, the next read asks in full.
+            let answers = self.answers.lock().expect("lock");
+            let answer = answers.get(&url).ok_or_else(|| format!("GET {url}: 304 for an answer no longer kept"))?;
+            return serde_json::from_str(&answer.body).map_err(|e| format!("GET {url}: {e}"));
+        }
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             return Err(format!("GET {url}: HTTP {status}: {}", body.chars().take(200).collect::<String>()));
         }
-        response.json().await.map_err(|e| format!("GET {url}: {e}"))
+        let etag = response.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let body = response.text().await.map_err(|e| format!("GET {url}: {e}"))?;
+        let parsed = serde_json::from_str(&body).map_err(|e| format!("GET {url}: {e}"))?;
+        let mut answers = self.answers.lock().expect("lock");
+        match etag {
+            Some(etag) => {
+                if answers.len() >= MAX_ANSWERS && !answers.contains_key(&url) {
+                    answers.clear();
+                }
+                answers.insert(url, Answer { etag, body });
+            }
+            None => {
+                answers.remove(&url);
+            }
+        }
+        Ok(parsed)
     }
 }
 
@@ -237,5 +275,52 @@ mod tests {
         assert_eq!(jobs["lint"], "failure");
         assert_eq!(combine("pending", true, &jobs), "failure");
         assert_eq!(combine("success", false, &BTreeMap::new()), "success");
+    }
+
+    /// A fake API with one PR. It answers 304 to a request that carries the current ETag, and counts the full answers.
+    async fn fake_api(etag: Arc<Mutex<String>>, full: Arc<std::sync::atomic::AtomicUsize>) -> String {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::get;
+        let pull = move |headers: HeaderMap| {
+            let (etag, full) = (etag.clone(), full.clone());
+            async move {
+                let current = etag.lock().unwrap().clone();
+                if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(current.as_str()) {
+                    return (StatusCode::NOT_MODIFIED, [("etag", current)], String::new());
+                }
+                full.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let merged = current != "\"open\"";
+                let body = serde_json::json!({
+                    "head": {"sha": "abc"}, "base": {"ref": "main"}, "merged": merged, "merged_at": null,
+                    "state": if merged { "closed" } else { "open" }
+                });
+                (StatusCode::OK, [("etag", current)], body.to_string())
+            }
+        };
+        let app = axum::Router::new().route("/repos/example-org/web-app/pulls/7", get(pull));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_read_is_answered_from_the_kept_answer() {
+        let etag = Arc::new(Mutex::new("\"open\"".to_string()));
+        let full = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let api = fake_api(etag.clone(), full.clone()).await;
+        let github = GitHub::with_api("token".into(), "example-org/web-app".into(), api);
+
+        assert_eq!(github.pr_end(7).await, Ok(PrEnd::Open));
+        // Twice more, unchanged: GitHub answers 304 (which costs nothing), and the kept answer is read again
+        assert_eq!(github.pr_end(7).await, Ok(PrEnd::Open));
+        assert_eq!(github.pr_end(7).await, Ok(PrEnd::Open));
+        assert_eq!(full.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // The PR merges: the ETag changes, so the read is answered in full and the new answer is kept
+        *etag.lock().unwrap() = "\"merged\"".to_string();
+        assert_eq!(github.pr_end(7).await, Ok(PrEnd::Merged { at: None }));
+        assert_eq!(github.pr_end(7).await, Ok(PrEnd::Merged { at: None }));
+        assert_eq!(full.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

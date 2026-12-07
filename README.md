@@ -19,9 +19,12 @@ Deploy Queue is built on [Fleetlayer](https://fleetlayer.ai), and runs on its ow
   an entry on hold when its owner is away. The server enforces this in SQLite transactions, and unique indexes keep one
   holder and one active entry per PR. A PR that joins again replaces its Done entry.
 - **The holder's steps come from CI.** The settings list the steps a branch goes through while it holds staging:
-  approvals, deploys (each made of CI jobs), a report the agent gives (staging QA) and the merge. Every 30 seconds the
-  server reads each active PR and its head commit's CI jobs from GitHub (commit statuses, which CircleCI and others
-  report per job, and check runs, for GitHub Actions) and works out the holder's step. A failed deploy job shows as
+  approvals, deploys (each made of CI jobs), a report the agent gives (staging QA) and the merge. Every 30 seconds
+  (`timing.poll`) the server reads the holder's PR and the next one in line, with their head commits' CI jobs, from
+  GitHub (commit statuses, which CircleCI and others report per job, and check runs, for GitHub Actions) and works
+  out the holder's step. The other waiting PRs, which only show their CI, are read every 5 minutes. Each read is
+  conditional (`If-None-Match`), and GitHub doesn't count an unchanged answer against the token's hourly allowance,
+  so a long queue stays well inside it. A failed deploy job shows as
   Deploy failed. When CI merges the PR, staging is released as shipped and the next entry's turn starts. A waiting PR
   that's merged or closed leaves, and a waiting entry's CI shows on its card.
 - **Approvals stay in your deploy tool.** The queue shows "waiting for approval", and where it happens, but approves

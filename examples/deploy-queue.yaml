@@ -64,7 +64,7 @@ claims:
 timing:
   warn_after: 2m
   stale_after: 5m
-  poll: 30s
+  poll: 30s            # the holder and the next in line; the rest of the queue is read every 5 minutes
   resume_grace: 1h
 
 cli: bin/deploy-queue

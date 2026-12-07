@@ -204,14 +204,18 @@ async fn start(
         let every = config.timing.poll_secs;
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(every));
-            // An expired entry only waits for its PR to merge: every 5 minutes is soon enough
-            let expired_every = (300 / every).max(1);
+            // Every poll reads the entry that holds the environment and the next in line: their phases move the queue
+            // on. The other waiting entries only show their CI, and an expired one only waits for its PR to merge:
+            // every 5 minutes is soon enough for both, and keeps a long queue inside the token's hourly allowance.
+            let all_every = (300 / every).max(1);
             let mut n = 0u64;
             loop {
                 tick.tick().await;
-                poller.sync_github(&github).await;
-                if n.is_multiple_of(expired_every) {
+                if n.is_multiple_of(all_every) {
+                    poller.sync_github(&github).await;
                     poller.sync_expired(&github).await;
+                } else {
+                    poller.sync_front(&github).await;
                 }
                 n = n.wrapping_add(1);
             }

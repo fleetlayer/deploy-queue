@@ -118,6 +118,20 @@ async fn only_the_top_entry_takes_an_empty_staging() {
 }
 
 #[tokio::test]
+async fn the_front_of_the_queue_is_the_holder_and_the_next_in_line() {
+    let state = app();
+    assert_eq!(state.front_prs().unwrap(), Vec::<i64>::new());
+    let first = join(&state, 101).await;
+    join(&state, 102).await;
+    join(&state, 103).await;
+    // Nobody holds the environment: only the first one waiting is read at every poll
+    assert_eq!(state.front_prs().unwrap(), vec![101]);
+    let (status, _) = post(&state, &format!("/api/entries/{first}/take"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state.front_prs().unwrap(), vec![101, 102]);
+}
+
+#[tokio::test]
 async fn a_pr_joins_once() {
     let state = app();
     join(&state, 1).await;

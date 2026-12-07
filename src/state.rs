@@ -143,10 +143,21 @@ impl AppState {
         Ok(expired.into_iter().map(|(_, entry)| entry).collect())
     }
 
-    /// Reads every active entry's PR from GitHub and applies what it shows. The server runs it every 30 seconds when
-    /// it has a GitHub token. A PR GitHub can't read keeps its entry as it is.
+    /// Reads every active entry's PR from GitHub and applies what it shows. The server runs it every 5 minutes when it
+    /// has a GitHub token: a waiting entry only shows its CI. A PR GitHub can't read keeps its entry as it is.
     pub async fn sync_github(&self, github: &GitHub) {
         self.sync_prs(github, None).await
+    }
+
+    /// Like `sync_github`, for the entries whose phases move the queue on: the one that holds the environment and the
+    /// next in line. The server runs it at every poll (`timing.poll`), so those two cost a few reads each time and
+    /// the rest of a long queue costs none.
+    pub async fn sync_front(&self, github: &GitHub) {
+        match self.front_prs() {
+            Ok(front) if front.is_empty() => {}
+            Ok(front) => self.sync_prs(github, Some(&front)).await,
+            Err(e) => tracing::error!(error = %e, "listing the front entries for the GitHub sync failed"),
+        }
     }
 
     /// Like `sync_github`, for only the active entries whose PR is in `only` (a webhook said something changed).
@@ -225,6 +236,13 @@ impl AppState {
             self.changed();
         }
         changed
+    }
+
+    /// The PR numbers of the entry that holds the environment and of the first one waiting.
+    pub fn front_prs(&self) -> queue::Result<Vec<i64>> {
+        let db = self.db();
+        let snapshot = queue::snapshot(&db)?;
+        Ok(snapshot.staging.iter().chain(snapshot.waiting.first()).map(|e| e.pr_number).collect())
     }
 
     /// (entry id, PR number) for every entry in Staging, Waiting or On hold.
