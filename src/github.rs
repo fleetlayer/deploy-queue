@@ -13,13 +13,14 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::config::Config;
+use crate::github_app::AppAuth;
 use crate::pipeline::PrState;
 use crate::time::parse_utc;
 
 #[derive(Clone)]
 pub struct GitHub {
     client: reqwest::Client,
-    token: String,
+    auth: Arc<Auth>,
     /// `owner/name`
     repo: String,
     api: String,
@@ -30,6 +31,14 @@ pub struct GitHub {
 struct Answer {
     etag: String,
     body: String,
+}
+
+/// How the reads sign in.
+pub enum Auth {
+    /// A token: a person's, or a fine-grained token on their account. Reads count against their hourly allowance.
+    Token(String),
+    /// A GitHub App's installation: reads count against the app's own allowance.
+    App(Box<AppAuth>),
 }
 
 /// More URLs than this and the remembered answers start over: head commits change, so old URLs are never asked again.
@@ -91,18 +100,18 @@ pub struct CheckRun {
 }
 
 impl GitHub {
-    pub fn new(token: String, repo: String) -> Self {
-        Self::with_api(token, repo, "https://api.github.com".into())
+    pub fn new(auth: Auth, repo: String) -> Self {
+        Self::with_api(auth, repo, "https://api.github.com".into())
     }
 
     /// For tests: a fake API.
-    pub fn with_api(token: String, repo: String, api: String) -> Self {
+    pub fn with_api(auth: Auth, repo: String, api: String) -> Self {
         let client = reqwest::Client::builder()
             .user_agent("fleetlayer-deploy-queue")
             .timeout(Duration::from_secs(15))
             .build()
             .expect("building the GitHub HTTP client");
-        Self { client, token, repo, api, answers: Arc::default() }
+        Self { client, auth: Arc::new(auth), repo, api, answers: Arc::default() }
     }
 
     pub fn repo(&self) -> &str {
@@ -144,11 +153,15 @@ impl GitHub {
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
         let url = format!("{}/repos/{}/{path}", self.api, self.repo);
+        let token = match &*self.auth {
+            Auth::Token(token) => token.clone(),
+            Auth::App(app) => app.token(&self.client, &self.api, &self.repo).await?,
+        };
         let known = self.answers.lock().expect("lock").get(&url).map(|a| a.etag.clone());
         let mut request = self
             .client
             .get(&url)
-            .bearer_auth(&self.token)
+            .bearer_auth(&token)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(etag) = &known {
@@ -309,7 +322,7 @@ mod tests {
         let etag = Arc::new(Mutex::new("\"open\"".to_string()));
         let full = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let api = fake_api(etag.clone(), full.clone()).await;
-        let github = GitHub::with_api("token".into(), "example-org/web-app".into(), api);
+        let github = GitHub::with_api(Auth::Token("token".into()), "example-org/web-app".into(), api);
 
         assert_eq!(github.pr_end(7).await, Ok(PrEnd::Open));
         // Twice more, unchanged: GitHub answers 304 (which costs nothing), and the kept answer is read again
@@ -322,5 +335,61 @@ mod tests {
         assert_eq!(github.pr_end(7).await, Ok(PrEnd::Merged { at: None }));
         assert_eq!(github.pr_end(7).await, Ok(PrEnd::Merged { at: None }));
         assert_eq!(full.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+    #[tokio::test]
+    async fn an_app_reads_with_its_installation_token_and_keeps_it_until_near_expiry() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let minted = Arc::new(AtomicUsize::new(0));
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let bearer = |h: &HeaderMap| h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let installation = {
+            let lookups = lookups.clone();
+            move |h: HeaderMap| {
+                let lookups = lookups.clone();
+                async move {
+                    lookups.fetch_add(1, SeqCst);
+                    // Signed with the app's JWT: three dot-separated parts
+                    assert_eq!(bearer(&h).trim_start_matches("Bearer ").split('.').count(), 3);
+                    (StatusCode::OK, r#"{"id": 42}"#)
+                }
+            }
+        };
+        let access_tokens = {
+            let minted = minted.clone();
+            move || {
+                let minted = minted.clone();
+                async move {
+                    minted.fetch_add(1, SeqCst);
+                    let body = serde_json::json!({"token": "ghs_installation", "expires_at": "2999-01-01T00:00:00Z"});
+                    (StatusCode::CREATED, body.to_string())
+                }
+            }
+        };
+        let pull = move |h: HeaderMap| async move {
+            if bearer(&h) != "Bearer ghs_installation" {
+                return (StatusCode::UNAUTHORIZED, String::new());
+            }
+            let body = serde_json::json!({"head": {"sha": "abc"}, "base": {"ref": "main"}, "merged": false,
+                "merged_at": null, "state": "open"});
+            (StatusCode::OK, body.to_string())
+        };
+        let app = axum::Router::new()
+            .route("/repos/example-org/web-app/installation", get(installation))
+            .route("/app/installations/42/access_tokens", post(access_tokens))
+            .route("/repos/example-org/web-app/pulls/7", get(pull));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let auth = AppAuth::new("123".into(), &crate::github_app::test_key(), None).unwrap();
+        let github =
+            GitHub::with_api(Auth::App(Box::new(auth)), "example-org/web-app".into(), format!("http://{addr}"));
+        for _ in 0..3 {
+            assert_eq!(github.pr_end(7).await, Ok(PrEnd::Open));
+        }
+        assert_eq!(minted.load(SeqCst), 1, "one installation token for every read until it nears expiry");
+        assert_eq!(lookups.load(SeqCst), 1);
     }
 }

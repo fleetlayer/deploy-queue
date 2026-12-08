@@ -54,6 +54,10 @@ ci:
 github:
   repo: example-org/web-app
   token_env: GITHUB_TOKEN   # read-only: pull requests and commit statuses
+  # Or sign in as a GitHub App (read: pull requests, commit statuses, checks), on its own hourly allowance:
+  # app:
+  #   id: 123456
+  #   private_key_file: /run/secrets/github-app.pem
 
 claims:
   label: Terraform

@@ -143,8 +143,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let github = config
                 .github
                 .as_ref()
-                .and_then(|g| g.token.clone().map(|token| GitHub::new(token, g.repo.clone())))
-                .ok_or("compare reads GitHub: set github in the settings, with a token")?;
+                .and_then(|g| g.client())
+                .ok_or("compare reads GitHub: set github in the settings, with a token or an app")?;
             deploy_queue::compare::run(&config, &github, &with).await
         }
     }
@@ -172,9 +172,9 @@ async fn start(
 ) -> Result<(AppState, std::net::SocketAddr, Option<GitHub>), Box<dyn std::error::Error>> {
     let slack = config.slack.as_ref().map(|s| Slack::new(s.token.clone(), s.channel.clone()));
     // Without a token, phases change only when agents take the environment and report
-    let github = config.github.as_ref().and_then(|g| g.token.clone().map(|token| GitHub::new(token, g.repo.clone())));
+    let github = config.github.as_ref().and_then(|g| g.client());
     if config.github.is_some() && github.is_none() {
-        tracing::warn!("github: no token, so phases change only when agents take the environment and report");
+        tracing::warn!("github: no token or app, so phases change only when agents take the environment and report");
     }
     let conn = open(&config)?;
     let state = AppState::new(conn, config.clone(), slack.clone(), now())?;

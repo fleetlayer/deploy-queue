@@ -24,7 +24,8 @@ Deploy Queue is built on [Fleetlayer](https://fleetlayer.ai), and runs on its ow
   GitHub (commit statuses, which CircleCI and others report per job, and check runs, for GitHub Actions) and works
   out the holder's step. The other waiting PRs, which only show their CI, are read every 5 minutes. Each read is
   conditional (`If-None-Match`), and GitHub doesn't count an unchanged answer against the token's hourly allowance,
-  so a long queue stays well inside it. A failed deploy job shows as
+  so a long queue stays well inside it. Signed in as a GitHub App (`github.app`), the reads use the app's own
+  allowance, not a person's, which their `gh` and every agent's share. A failed deploy job shows as
   Deploy failed. When CI merges the PR, staging is released as shipped and the next entry's turn starts. A waiting PR
   that's merged or closed leaves, and a waiting entry's CI shows on its card.
 - **Approvals stay in your deploy tool.** The queue shows "waiting for approval", and where it happens, but approves
@@ -64,7 +65,7 @@ deploy-queue token add laptop -c deploy-queue.yaml   # one token per client, pri
 | `steps` | What the holder goes through: `approval`, `deploy` (its `environments`, the CI `jobs` it's made of, and the `live` jobs that mean it's done), `report` (the agent reports passed or failed) and `merge`. Each step's `id` is stored as the holder's phase, so keep it stable. |
 | `failure_jobs`, `shipped_job` | Jobs whose failure is a failed deploy; a job whose success means the branch shipped. |
 | `ci` | `status_prefixes` (commit status contexts that are CI jobs), `check_runs` (also read GitHub Actions jobs), `ignore` (jobs that report success before anything happened). |
-| `github` | `repo`, and a read-only token: `token_file`, or `token_env` (default `GITHUB_TOKEN`). |
+| `github` | `repo`, and either a read-only token (`token_file`, or `token_env`, default `GITHUB_TOKEN`) or a GitHub App: `app` with its `id`, its private key (`private_key_file`, or `private_key_env`, default `GITHUB_APP_PRIVATE_KEY`) and optionally `installation_id` (otherwise looked up from the repo). The app needs read access to pull requests, commit statuses and, with `ci.check_runs`, checks. |
 | `claims` | `label` for the section, and `components`: patterns with `{environment}`, or an `environment` each. |
 | `timing` | `warn_after`, `stale_after`, `waiting_stale_after`, `poll`, `resume_grace`. |
 | `slack` | `channel`, and the bot's token: `token_file` or `token_env` (default `SLACK_BOT_TOKEN`). |

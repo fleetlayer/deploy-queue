@@ -11,6 +11,7 @@ pub mod compare;
 pub mod config;
 pub mod fleet;
 pub mod github;
+pub mod github_app;
 pub mod glob;
 pub mod page;
 pub mod pause;

@@ -125,11 +125,47 @@ pub struct Ci {
     pub ignore: Vec<Glob>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GitHubConfig {
     /// `owner/name`
     pub repo: String,
     pub token: Option<String>,
+    /// Reads sign in as this GitHub App's installation, on the app's own allowance. Wins over `token`.
+    pub app: Option<GitHubApp>,
+}
+
+#[derive(Clone)]
+pub struct GitHubApp {
+    pub id: String,
+    pub private_key: String,
+    /// Looked up from the repo when not given.
+    pub installation_id: Option<i64>,
+}
+
+impl std::fmt::Debug for GitHubConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitHubConfig")
+            .field("repo", &self.repo)
+            .field("token", &self.token.as_ref().map(|_| "…"))
+            .field("app", &self.app.as_ref().map(|a| &a.id))
+            .finish()
+    }
+}
+
+impl GitHubConfig {
+    /// The client the sync reads with: as the app if there is one, else with the token; none without either.
+    pub fn client(&self) -> Option<crate::github::GitHub> {
+        use crate::github::{Auth, GitHub};
+        let auth = match (&self.app, &self.token) {
+            (Some(app), _) => Auth::App(Box::new(
+                crate::github_app::AppAuth::new(app.id.clone(), &app.private_key, app.installation_id)
+                    .expect("the key was checked when the settings were read"),
+            )),
+            (None, Some(token)) => Auth::Token(token.clone()),
+            (None, None) => return None,
+        };
+        Some(GitHub::new(auth, self.repo.clone()))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +320,17 @@ struct RawGitHub {
     /// A file holding the token, or else the variable it's in (default GITHUB_TOKEN).
     token_file: Option<PathBuf>,
     token_env: Option<String>,
+    app: Option<RawGitHubApp>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGitHubApp {
+    id: u64,
+    installation_id: Option<i64>,
+    /// A file holding the app's private key (PEM), or else the variable it's in (default GITHUB_APP_PRIVATE_KEY).
+    private_key_file: Option<PathBuf>,
+    private_key_env: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -457,8 +504,25 @@ impl Config {
                 if g.repo.split('/').count() != 2 {
                     problems.push(format!("github: repo {:?} isn't owner/name", g.repo));
                 }
+                let app = g.app.and_then(|a| {
+                    let env = a.private_key_env.as_deref().or(Some("GITHUB_APP_PRIVATE_KEY"));
+                    let Some(private_key) = secret(a.private_key_file, env, base, &mut problems) else {
+                        problems
+                            .push("github: app: no private key (private_key_file, or GITHUB_APP_PRIVATE_KEY)".into());
+                        return None;
+                    };
+                    let id = a.id.to_string();
+                    if let Err(e) = crate::github_app::AppAuth::new(id.clone(), &private_key, a.installation_id) {
+                        problems.push(format!("github: app: {e}"));
+                        return None;
+                    }
+                    Some(GitHubApp { id, private_key, installation_id: a.installation_id })
+                });
+                if app.is_some() && (g.token_file.is_some() || g.token_env.is_some()) {
+                    problems.push("github: give a token or an app, not both".into());
+                }
                 let token = secret(g.token_file, g.token_env.as_deref().or(Some("GITHUB_TOKEN")), base, &mut problems);
-                Some(GitHubConfig { repo: g.repo, token })
+                Some(GitHubConfig { repo: g.repo, token, app })
             }
         };
 
