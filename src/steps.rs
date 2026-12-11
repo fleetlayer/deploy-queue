@@ -40,6 +40,17 @@ pub struct Notice {
     pub agent: String,
 }
 
+/// Free text a person or CI chose (a note, a job's name), as it goes into another session's message: one line, no
+/// control characters, at most 200 characters.
+fn quoted(text: &str) -> String {
+    let line: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(200) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line,
+    }
+}
+
 /// An entry's step: a key that changes when the step does, and the notice's words.
 pub fn step(entry: &Entry, turn: bool, config: &Config) -> (String, String) {
     let pr = entry.pr_number;
@@ -59,7 +70,7 @@ pub fn step(entry: &Entry, turn: bool, config: &Config) -> (String, String) {
             format!("PR #{pr} is on hold: it keeps its entry but doesn't take {holds} until someone puts it back."),
         ),
         Section::Staging => {
-            let label = pipeline::phase_label(config, &entry.phase, entry.failed_job.as_deref());
+            let label = quoted(&pipeline::phase_label(config, &entry.phase, entry.failed_job.as_deref()));
             let text = match (entry.phase.as_str(), config.step(&entry.phase).map(|(_, s)| s)) {
                 (pipeline::DEPLOY_FAILED, _) => format!("PR #{pr}'s deploy failed ({label}). It still holds {holds}."),
                 (_, Some(s)) if s.kind == StepKind::Report => format!(
@@ -74,8 +85,13 @@ pub fn step(entry: &Entry, turn: bool, config: &Config) -> (String, String) {
         }
         Section::Done => {
             let outcome = entry.outcome.map_or("done", Outcome::as_str);
-            let note =
-                entry.outcome_note.as_deref().filter(|n| !n.is_empty()).map(|n| format!(" ({n})")).unwrap_or_default();
+            let note = entry
+                .outcome_note
+                .as_deref()
+                .map(quoted)
+                .filter(|n| !n.is_empty())
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
             let text = match entry.outcome {
                 Some(Outcome::Shipped) => format!("PR #{pr} shipped: it's merged, and {holds} is free."),
                 Some(Outcome::BackedOff) => format!("PR #{pr} gave {holds} back without shipping{note}."),
@@ -321,6 +337,19 @@ mod tests {
 
         let s = steps(&mut t, vec![entry(4, Section::OnHold, "on_hold")], None, 10_006);
         assert_eq!(s[0].1, "on_hold");
+    }
+
+    /// A note or a job's name someone chose reaches another session as one short line.
+    #[test]
+    fn free_text_is_one_short_line() {
+        assert_eq!(quoted("the PR\nwas\u{1b}[31m closed"), "the PR was [31m closed");
+        let long = quoted(&"x".repeat(500));
+        assert_eq!(long.chars().count(), 201);
+        assert!(long.ends_with('…'));
+        let mut left = entry(1, Section::Done, "waiting");
+        left.outcome = Some(Outcome::Left);
+        left.outcome_note = Some("a\nb".into());
+        assert_eq!(step(&left, false, &crate::config::install_example()).1, "PR #1001 left the queue (a b).");
     }
 
     #[test]
