@@ -112,7 +112,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Serve => {
             init_logs();
-            start(config.install()).await?;
+            let config = config.install();
+            let (state, _, _) = start(config.clone()).await?;
+            deploy_queue::steps::spawn(state, webhook_sink(&config).into_iter().collect());
             std::future::pending::<()>().await;
             Ok(())
         }
@@ -128,7 +130,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
             });
-            let plugin = deploy_queue::fleet::Plugin::new(state, config, github, format!("http://{addr}"));
+            // Each step goes to its entry's session through the node, and to the webhook when there is one
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let sinks = std::iter::once(tx).chain(webhook_sink(&config)).collect();
+            deploy_queue::steps::spawn(state.clone(), sinks);
+            let plugin = deploy_queue::fleet::Plugin::new(state, config, github, format!("http://{addr}"), rx);
             fleetlayer_plugin::serve_stdio(std::sync::Arc::new(plugin)).await;
             // The node closed stdin: it's stopping the plugin
             Ok(())
@@ -148,6 +154,14 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             deploy_queue::compare::run(&config, &github, &with).await
         }
     }
+}
+
+/// The webhook's sender, when the settings have one.
+fn webhook_sink(config: &Config) -> Option<tokio::sync::mpsc::UnboundedSender<deploy_queue::steps::Notice>> {
+    let webhook = config.webhook.clone()?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    deploy_queue::webhook::spawn(webhook, rx);
+    Some(tx)
 }
 
 fn open(config: &Config) -> Result<Connection, Box<dyn std::error::Error>> {

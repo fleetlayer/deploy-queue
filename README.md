@@ -69,6 +69,7 @@ deploy-queue token add laptop -c deploy-queue.yaml   # one token per client, pri
 | `claims` | `label` for the section, and `components`: patterns with `{environment}`, or an `environment` each. |
 | `timing` | `warn_after`, `stale_after`, `waiting_stale_after`, `poll`, `resume_grace`. |
 | `slack` | `channel`, and the bot's token: `token_file` or `token_env` (default `SLACK_BOT_TOKEN`). |
+| `webhook` | Where each entry's step notices go as signed webhooks: `url_file` or `url_env` (default `DEPLOY_QUEUE_WEBHOOK_URL`), and the signing secret, `secret_file` or `secret_env` (default `DEPLOY_QUEUE_WEBHOOK_SECRET`). Needs `github.repo`. See below. |
 | `server` | `listen`, `database`, and `auth`: `tokens` (the default) or `open`. With `user_header`, a signing-in proxy in front names the person on the page's requests. |
 
 Secrets never go in the settings file: only the path of a file that holds one, or a variable's name.
@@ -167,8 +168,11 @@ What changes for agents:
 - **No keepalive.** After joining, the agent takes a lease: `fleetlayer lease acquire deploy-queue --payload
   '{"pr":"1093"}' --wait`. While its session runs, the entry is connected; when the session dies, the lease ends, and
   the entry loses its turn after `timing.stale_after` and expires like any other.
-- **Its turn arrives as a message.** When the environment is free and its entry is first, the session gets a message
-  from `plugin:deploy-queue@<node>`. The `wait` tool waits for it too.
+- **Every step arrives as a message.** The session that joined hears from `plugin:deploy-queue@<node>` at each step of
+  its deploy: its turn (the environment is free and it's first), every phase while it holds the environment (an
+  approval it waits for, each deploy, the report that's its to run, a failed deploy, the merge), being put on hold, and
+  how it left (shipped, backed off, left, taken out, expired). It needs no CI watcher of its own for the deploy. The
+  `wait` tool still waits for its turn.
 - **CI within seconds.** Each GitHub event on the CI channel about a queued PR (a job's status, a check run, the PR
   merging) reads that PR again at once; the poll every `timing.poll` stays as the fallback.
 - **Lease and CI events** only say "this entry's session is alive" and "read this PR again": GitHub stays the truth
@@ -180,6 +184,35 @@ What changes for agents:
   node's health red.
 
 Entries joined over the HTTP API (clients outside the fleet) keep working beside them, with their long-polls.
+
+## Step notices as webhooks
+
+Run on its own, or with sessions on another Fleetlayer plane, the queue can still tell each entry's session every step
+of its deploy: give it a `webhook`. Each step is one POST, signed by the [Standard Webhooks](https://www.standardwebhooks.com)
+spec (`webhook-id`, `webhook-timestamp`, `webhook-signature`; a `whsec_` secret or any other text), with this JSON:
+
+```json
+{"type": "deploy-queue.step", "id": "12-turn-1765432100", "subject": "example-org/web-app#1093",
+ "repo": "example-org/web-app", "pr": 1093, "pr_url": "https://github.com/example-org/web-app/pull/1093",
+ "step": "turn", "section": "waiting", "agent": "web-34",
+ "summary": "Deploy queue: It's PR #1093's turn: staging is free and it's first in line. ..."}
+```
+
+`step` is `joined`, `turn`, `on_hold`, a step's `id` from the settings, `deploy_failed`, `report_failed`, or how the
+entry left (`shipped`, `backed_off`, `left`, `removed`, `expired`). `id` is unique per step, for dropping repeats. A
+failed delivery is tried four more times over half a minute; `GET /up/webhook` answers 503 while notices don't get
+through, for a monitor.
+
+To a Fleetlayer webhook endpoint with the same signing secret, pinned to the generic reader with the subject and
+repeat key taken from the body, each notice reaches the sessions subscribed to the PR on that channel (`fleetlayer
+subscribe ci --pr 1093`, which a CLI can run when its session joins):
+
+```sh
+fleetlayer admin endpoint add --label deploy-queue --channel ci --secret-file deploy-queue-webhook-secret
+fleetlayer endpoint config deploy-queue --reader generic --subject '{subject}' --repeat-key '{id}'
+```
+
+Who hears is up to the subscriptions on the Fleetlayer side; the webhook's `agent` is only shown.
 
 ## API
 
