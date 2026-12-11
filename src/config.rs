@@ -45,6 +45,9 @@ pub struct Config {
     pub claims: Claims,
     pub timing: Timing,
     pub slack: Option<SlackConfig>,
+    /// Where each entry's step notices go as signed webhooks (`webhook.rs`), when the queue doesn't run as a
+    /// Fleetlayer plugin or its sessions are on another plane.
+    pub webhook: Option<Arc<crate::webhook::WebhookConfig>>,
     /// The CLI agents use, as people should type it in announcements ("bin/deploy-queue").
     pub cli: String,
     /// One line under the page: where the instructions for agents live.
@@ -250,6 +253,7 @@ struct Raw {
     #[serde(default)]
     timing: RawTiming,
     slack: Option<RawSlack>,
+    webhook: Option<RawWebhook>,
     #[serde(default = "default_cli")]
     cli: String,
     #[serde(default)]
@@ -364,6 +368,15 @@ struct RawSlack {
     channel: String,
     token_file: Option<PathBuf>,
     token_env: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWebhook {
+    url_file: Option<PathBuf>,
+    url_env: Option<String>,
+    secret_file: Option<PathBuf>,
+    secret_env: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -580,6 +593,42 @@ impl Config {
             }
         };
 
+        let webhook = match raw.webhook {
+            None => None,
+            Some(w) => {
+                let url =
+                    secret(w.url_file, w.url_env.as_deref().or(Some("DEPLOY_QUEUE_WEBHOOK_URL")), base, &mut problems);
+                let key = secret(
+                    w.secret_file,
+                    w.secret_env.as_deref().or(Some("DEPLOY_QUEUE_WEBHOOK_SECRET")),
+                    base,
+                    &mut problems,
+                );
+                let repo = github.as_ref().map(|g: &GitHubConfig| g.repo.clone());
+                match (url, key, repo) {
+                    (Some(url), Some(secret), Some(repo)) => {
+                        if !url.starts_with("https://") && !url.starts_with("http://") {
+                            problems.push("webhook: the URL must start with https:// or http://".into());
+                        }
+                        Some(Arc::new(crate::webhook::WebhookConfig { url, secret, repo }))
+                    }
+                    (None, ..) => {
+                        problems.push("webhook: no URL (url_file, or DEPLOY_QUEUE_WEBHOOK_URL)".into());
+                        None
+                    }
+                    (_, None, _) => {
+                        problems
+                            .push("webhook: no signing secret (secret_file, or DEPLOY_QUEUE_WEBHOOK_SECRET)".into());
+                        None
+                    }
+                    (.., None) => {
+                        problems.push("webhook: needs github.repo, to name each PR".into());
+                        None
+                    }
+                }
+            }
+        };
+
         let auth = match raw.server.auth.as_deref().unwrap_or("tokens") {
             "open" => Auth::Open,
             "tokens" => Auth::Tokens { user_header: raw.server.user_header },
@@ -639,6 +688,7 @@ impl Config {
             claims,
             timing,
             slack,
+            webhook,
             cli: raw.cli,
             footer: raw.footer,
             resume_pattern,
@@ -761,6 +811,29 @@ mod tests {
     use super::*;
 
     pub const EXAMPLE: &str = include_str!("../examples/deploy-queue.yaml");
+
+    /// The webhook's URL and secret come from files (or variables), never the settings themselves.
+    #[test]
+    fn a_webhook_reads_its_url_and_secret_from_files() {
+        let dir = std::env::temp_dir().join(format!("dq-webhook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("url"), "https://hooks.example.com/h/abc\n").unwrap();
+        std::fs::write(dir.join("secret"), "whsec_c2VjcmV0").unwrap();
+        let with = |w: &str| format!("{EXAMPLE}\nwebhook:\n{w}");
+        let c = Config::parse(&with("  url_file: url\n  secret_file: secret\n"), &dir).unwrap();
+        let w = c.webhook.unwrap();
+        assert_eq!(
+            (w.url.as_str(), w.secret.as_str(), w.repo.as_str()),
+            ("https://hooks.example.com/h/abc", "whsec_c2VjcmV0", "example-org/web-app")
+        );
+        let e = Config::parse(&with("  url_file: url\n  secret_env: DQ_TEST_NOT_SET\n"), &dir).unwrap_err();
+        assert!(e.contains("webhook: no signing secret"), "{e}");
+        std::fs::write(dir.join("ftp"), "ftp://x").unwrap();
+        let e = Config::parse(&with("  url_file: ftp\n  secret_file: secret\n"), &dir).unwrap_err();
+        assert!(e.contains("https://"), "{e}");
+        assert!(Config::parse(EXAMPLE, &dir).unwrap().webhook.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_example_reads() {

@@ -72,6 +72,11 @@ timing:
   poll: 30s            # the holder and the next in line; the rest of the queue is read every 5 minutes
   resume_grace: 1h
 
+# Each entry's step notices as signed webhooks (Standard Webhooks), e.g. to a Fleetlayer webhook endpoint:
+# webhook:
+#   url_file: /run/secrets/deploy-queue-webhook-url
+#   secret_file: /run/secrets/deploy-queue-webhook-secret
+
 cli: bin/deploy-queue
 footer: "How agents use it: `docs/deploy-queue.md` in the app's repo."
 

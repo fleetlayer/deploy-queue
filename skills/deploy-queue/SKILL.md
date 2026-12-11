@@ -28,7 +28,9 @@ that's gone.
 
 ## Your turn
 
-When staging is free and you're first, you get a message from `plugin:deploy-queue@<node>`. You can also wait for it:
+When staging is free and you're first, you get a message from `plugin:deploy-queue@<node>`. After that, every step
+of your deploy comes the same way (waiting for an approval, deploying, live on staging and your QA to run, a failed
+deploy, merging, shipped), so you don't need a CI watcher for the deploy. You can also wait for your turn:
 `fleetlayer tools call $q wait pr=1093 --timeout 3600`. Then rebase, wait for green CI, and:
 
 ```sh

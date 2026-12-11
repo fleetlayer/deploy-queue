@@ -31,6 +31,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/fragment", get(fragment))
         .route("/up", get(up))
+        .route("/up/webhook", get(up_webhook))
         .route("/api/queue", get(api_queue))
         .route("/api/changes", get(api_changes))
         .route("/api/pause", post(api_pause))
@@ -305,6 +306,22 @@ fn poll_duration(timeout: Option<u64>) -> Duration {
 async fn up(State(state): State<AppState>) -> ApiResult<&'static str> {
     state.db().query_row("SELECT 1", [], |_| Ok(()))?;
     Ok("ok")
+}
+
+/// Whether step notices reach the webhook: 200 while they do (or there's none), 503 once one was given up on, until
+/// the next gets through. For a monitor: `/up` stays about the server itself.
+async fn up_webhook(State(state): State<AppState>) -> Response {
+    if state.config().webhook.is_none() {
+        return "no webhook".into_response();
+    }
+    match crate::webhook::failing_since() {
+        None => "ok".into_response(),
+        Some(t) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("step notices haven't reached the webhook since {}", crate::time::fmt_utc(t)),
+        )
+            .into_response(),
+    }
 }
 
 async fn index(State(state): State<AppState>) -> ApiResult<Response> {

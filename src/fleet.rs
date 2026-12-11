@@ -62,14 +62,20 @@ struct Inner {
     leases: Mutex<HashMap<i64, String>>,
     /// When a CI event last made each PR be read again.
     last_read: Mutex<HashMap<i64, i64>>,
-    /// The entry whose session was last told it's its turn.
-    told_turn: Mutex<Option<i64>>,
+    /// Step notices for entries' sessions, until the plugin starts telling them.
+    steps: Mutex<Option<mpsc::UnboundedReceiver<crate::steps::Notice>>>,
     /// Problems with the node's channels, for the plugin's status.
     subscribe_problems: Mutex<Vec<String>>,
 }
 
 impl Plugin {
-    pub fn new(state: AppState, config: Arc<Config>, github: Option<GitHub>, url: String) -> Self {
+    pub fn new(
+        state: AppState,
+        config: Arc<Config>,
+        github: Option<GitHub>,
+        url: String,
+        steps: mpsc::UnboundedReceiver<crate::steps::Notice>,
+    ) -> Self {
         Plugin {
             inner: Arc::new(Inner {
                 state,
@@ -79,7 +85,7 @@ impl Plugin {
                 peer: OnceLock::new(),
                 leases: Mutex::new(HashMap::new()),
                 last_read: Mutex::new(HashMap::new()),
-                told_turn: Mutex::new(None),
+                steps: Mutex::new(Some(steps)),
                 subscribe_problems: Mutex::new(vec![]),
             }),
         }
@@ -135,6 +141,9 @@ async fn start(inner: Arc<Inner>) {
             }
         }
     }
+    if let Some(steps) = inner.steps.lock().expect("lock").take() {
+        tokio::spawn(tell_steps(inner.clone(), steps));
+    }
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     inner.state.announce_to(tx);
     let announcer = inner.clone();
@@ -159,7 +168,6 @@ async fn start(inner: Arc<Inner>) {
     loop {
         tick.tick().await;
         keep_leased(&inner);
-        tell_turn(&inner).await;
         if n.is_multiple_of(12) {
             report_status(&inner);
         }
@@ -274,35 +282,15 @@ fn keep_leased(inner: &Inner) {
     }
 }
 
-/// Tells the first entry's session when the environment is free and it's its turn, once per turn.
-async fn tell_turn(inner: &Inner) {
-    let turn = {
-        let db = inner.state.db();
-        let Ok(snapshot) = queue::snapshot(&db) else { return };
-        if snapshot.staging.is_some() || snapshot.paused.is_some() {
-            None
-        } else {
-            let now = now();
-            snapshot.waiting.into_iter().find(|e| !queue::away(e, now))
+/// Sends each step notice to its entry's session (one that joined through the shared tool), as a message from the
+/// plugin.
+async fn tell_steps(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<crate::steps::Notice>) {
+    while let Some(notice) = rx.recv().await {
+        let (Some(owner), Some(peer)) = (&notice.owner, inner.peer.get()) else { continue };
+        let text = format!("Deploy queue: {}", notice.summary);
+        if let Err(e) = peer.request::<_, Value>(methods::MESSAGE_SEND, &json!({"to": owner, "text": text})).await {
+            tracing::warn!(to = %owner, step = %notice.step, error = %e.message, "telling a session its step failed");
         }
-    };
-    let Some(entry) = turn else {
-        *inner.told_turn.lock().expect("lock") = None;
-        return;
-    };
-    let Some(owner) = &entry.owner else { return };
-    if *inner.told_turn.lock().expect("lock") == Some(entry.id) {
-        return;
-    }
-    let Some(peer) = inner.peer.get() else { return };
-    let text = format!(
-        "Deploy queue: it's PR #{}'s turn: {} is free and it's first in line. Rebase, wait for green CI, then take {} \
-         (`{} take {}`).",
-        entry.pr_number, inner.config.holds, inner.config.holds, inner.config.cli, entry.pr_number
-    );
-    match peer.request::<_, Value>(methods::MESSAGE_SEND, &json!({"to": owner, "text": text})).await {
-        Ok(_) => *inner.told_turn.lock().expect("lock") = Some(entry.id),
-        Err(e) => tracing::warn!(to = %owner, error = %e.message, "telling a session it's its turn failed"),
     }
 }
 
@@ -315,6 +303,9 @@ fn report_status(inner: &Inner) {
         if since.is_none_or(|s| s > 600) && now() - inner.state.started_at() > 600 {
             problems.push("GitHub hasn't been read for 10 minutes: phases and CI on the page are stale".into());
         }
+    }
+    if let Some(t) = crate::webhook::failing_since() {
+        problems.push(format!("step notices haven't reached the webhook since {}", crate::time::fmt_utc(t)));
     }
     let problem = (!problems.is_empty()).then(|| problems.join("; "));
     peer.notify(
