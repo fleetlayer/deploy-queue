@@ -1420,3 +1420,12 @@ fn sqlite_mark(state: &AppState, id: i64, rack: &str) {
         )
         .unwrap();
 }
+
+/// A rollout can be checked from outside: the queue reports the database's schema version (and the image's commit,
+/// which a test build doesn't have).
+#[tokio::test]
+async fn the_queue_reports_its_schema_version() {
+    let state = app();
+    let body = queue(&state).await;
+    assert_eq!(body["schema"], deploy_queue::queue::LATEST_VERSION, "{body}");
+}

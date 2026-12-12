@@ -18,5 +18,8 @@ COPY --from=build /src/target/release/deploy-queue /usr/local/bin/deploy-queue
 USER 1000:1000
 # The settings file is mounted here; its server.database should be under /data
 ENV DEPLOY_QUEUE_CONFIG=/config/deploy-queue.yaml
+# The commit the image was built from, which GET /api/queue reports so a rollout can be checked from outside
+ARG GIT_SHA=
+ENV DEPLOY_QUEUE_COMMIT=$GIT_SHA
 EXPOSE 8080
 CMD ["deploy-queue", "serve"]
