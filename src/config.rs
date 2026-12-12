@@ -50,6 +50,9 @@ pub struct Config {
     pub webhook: Option<Arc<crate::webhook::WebhookConfig>>,
     /// The CLI agents use, as people should type it in announcements ("bin/deploy-queue").
     pub cli: String,
+    /// How the report notice tells the holder to report its result, in Markdown: `{cli}` and `{pr}` are filled in.
+    /// Each client names its own subcommands, so the server never guesses them.
+    pub report_command: String,
     /// One line under the page: where the instructions for agents live.
     pub footer: String,
     /// What an entry's resume command must look like (the page offers it to copy into a terminal).
@@ -256,6 +259,7 @@ struct Raw {
     webhook: Option<RawWebhook>,
     #[serde(default = "default_cli")]
     cli: String,
+    report_command: Option<String>,
     #[serde(default)]
     footer: String,
     resume_pattern: Option<String>,
@@ -400,6 +404,9 @@ fn default_title() -> String {
 fn default_cli() -> String {
     "deploy-queue".into()
 }
+
+/// The report notice's command when the settings don't name one.
+pub const DEFAULT_REPORT_COMMAND: &str = "`{cli} qa {pr} passed|failed`";
 
 /// `90s`, `5m`, `2h`, `1d`, or plain seconds.
 pub fn parse_duration(s: &str) -> Result<i64, String> {
@@ -658,6 +665,10 @@ impl Config {
             public_url: raw.server.public_url,
         };
 
+        let report_command = raw.report_command.unwrap_or_else(|| DEFAULT_REPORT_COMMAND.into());
+        if !report_command.contains("{pr}") {
+            problems.push(format!("report_command: {report_command:?} doesn't name the PR ({{pr}})"));
+        }
         let resume_pattern = raw.resume_pattern.as_deref().unwrap_or(DEFAULT_RESUME);
         let resume_pattern = regex::Regex::new(&format!("^(?:{resume_pattern})$")).unwrap_or_else(|e| {
             problems.push(format!("resume_pattern: {e}"));
@@ -690,6 +701,7 @@ impl Config {
             slack,
             webhook,
             cli: raw.cli,
+            report_command,
             footer: raw.footer,
             resume_pattern,
             server,
@@ -833,6 +845,17 @@ mod tests {
         assert!(e.contains("https://"), "{e}");
         assert!(Config::parse(EXAMPLE, &dir).unwrap().webhook.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The report notice's command comes from the settings, with `{cli}` and `{pr}` filled in by the notice.
+    #[test]
+    fn the_report_command_is_a_setting() {
+        let c = Config::parse(EXAMPLE, Path::new("/tmp")).unwrap();
+        assert_eq!(c.report_command, DEFAULT_REPORT_COMMAND);
+        let set = format!("{EXAMPLE}\nreport_command: \"`{{cli}} qa-passed {{pr}}`\"\n");
+        assert_eq!(Config::parse(&set, Path::new("/tmp")).unwrap().report_command, "`{cli} qa-passed {pr}`");
+        let e = Config::parse(&format!("{EXAMPLE}\nreport_command: \"{{cli}} qa\"\n"), Path::new("/tmp")).unwrap_err();
+        assert!(e.contains("report_command"), "{e}");
     }
 
     #[test]

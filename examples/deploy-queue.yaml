@@ -78,6 +78,8 @@ timing:
 #   secret_file: /run/secrets/deploy-queue-webhook-secret
 
 cli: bin/deploy-queue
+# How the report notice tells the holder to report, in Markdown; {cli} and {pr} are filled in. This is the default:
+# report_command: "`{cli} qa {pr} passed|failed`"
 footer: "How agents use it: `docs/deploy-queue.md` in the app's repo."
 
 server:
