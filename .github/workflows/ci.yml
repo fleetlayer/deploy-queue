@@ -67,7 +67,9 @@ jobs:
           push: true
           tags: ${{ env.IMAGE }}:${{ github.sha }}
           # A new value each run, so Debian's security fixes since the cached build get in (Dockerfile)
-          build-args: APT_FRESH=${{ github.run_id }}
+          build-args: |
+            APT_FRESH=${{ github.run_id }}
+            GIT_SHA=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

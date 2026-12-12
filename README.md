@@ -221,7 +221,7 @@ Who hears is up to the subscriptions on the Fleetlayer side; the webhook's `agen
 
 | Method and path | Body |
 |---|---|
-| `GET /api/queue` | `version`, `warn_after_secs`, `stale_after_secs`, `waiting_stale_after_secs`, `staging` (the holder), `waiting`, `on_hold`, `done`, `terraform` (the claims), `paused`, `resumed_at` |
+| `GET /api/queue` | `version`, `commit` (the image's, to check a rollout), `schema` (the database's schema version), `warn_after_secs`, `stale_after_secs`, `waiting_stale_after_secs`, `staging` (the holder), `waiting`, `on_hold`, `done`, `terraform` (the claims), `paused`, `resumed_at` |
 | `POST /api/pause` | `actor`, optional `note` (why, and when it runs again) |
 | `POST /api/unpause` | `actor` |
 | `GET /api/changes` | The latest 200 changes, newest first; `?pr=1278` for one PR's |

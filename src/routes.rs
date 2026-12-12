@@ -355,6 +355,11 @@ async fn fragment(State(state): State<AppState>, Query(q): Query<FragmentQuery>)
 #[derive(Serialize)]
 struct QueueResponse {
     version: u64,
+    /// The commit the server's image was built from (its `GIT_SHA`), when the build said
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
+    /// The database's schema version: `queue::LATEST_VERSION` once the server has migrated it
+    schema: i64,
     warn_after_secs: i64,
     stale_after_secs: i64,
     waiting_stale_after_secs: i64,
@@ -366,8 +371,11 @@ async fn api_queue(State(state): State<AppState>) -> ApiResult<Json<QueueRespons
     let version = state.version();
     let snapshot = queue::snapshot(&state.db())?;
     let config = state.config();
+    let schema = state.db().query_row("PRAGMA user_version", [], |r| r.get(0))?;
     Ok(Json(QueueResponse {
         version,
+        commit: std::env::var("DEPLOY_QUEUE_COMMIT").ok().filter(|c| !c.is_empty()),
+        schema,
         warn_after_secs: config.timing.warn_after_secs,
         stale_after_secs: config.timing.stale_after_secs,
         waiting_stale_after_secs: config.timing.waiting_stale_after_secs,
