@@ -43,7 +43,7 @@ Deploy Queue is built on [Fleetlayer](https://fleetlayer.ai), and runs on its ow
   on other components never wait; a claim that shares a component waits in line. A component can belong to an
   environment (`claims.components`): then an apply on it waits while the holder deploys there, and the holder's
   approval of a deploy there waits while the apply runs. A claim made for a PR (`pr`), such as its Lambda image tags,
-  is that PR's own change. While the PR holds staging, the claim's applies go through its deploy's mark, and the
+  is that PR's own change. While the PR holds staging, the claim's applies go through the mark its agent sets while approving the deploy (never once CI is rolling the deploy out), and the
   approval of a deploy to the claim's environments waits until the claim is released. A deploy started by mistake is
   taken back with `cancel`, and applies there can then go ahead.
 - **Where changes came from.** Every request that changes the queue is kept for a year in the `changes` table, with

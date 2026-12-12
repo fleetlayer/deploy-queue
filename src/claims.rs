@@ -344,8 +344,10 @@ pub fn start_apply(conn: &mut Connection, id: i64, component: &str, now: i64) ->
     }
     if let (Some(region), Some(holder)) = (region(component), queue::staging(&tx)?) {
         let racks = queue::deploying_racks(&holder, now);
-        // The holder's own change (its Lambda image tags) applies through its deploy's mark: the deploy needs it.
-        if racks.contains(&region) && claim.pr != Some(holder.pr_number) {
+        // The holder's own change (its Lambda image tags) applies through the mark its agent set while approving: the
+        // deploy needs it. Never while CI rolls the deploy out there (sc-12585).
+        let rolling = crate::pipeline::deploying_environments(&current(), &holder.phase).contains(&region.as_str());
+        if racks.contains(&region) && (rolling || claim.pr != Some(holder.pr_number)) {
             return Err(QueueError::Conflict(format!(
                 "{} is deploying to {}: apply {component} once that deploy is live",
                 holder.pr(),

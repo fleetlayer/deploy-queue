@@ -1393,8 +1393,18 @@ async fn the_holders_own_claim_applies_through_its_deploy_and_a_mistaken_deploy_
     let (status, body) = apply(&tags["id"], "racks/us").await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // Once released, the deploy goes ahead
     post(&state, &format!("/api/claims/{}/applied", tags["id"]), json!({})).await;
+
+    // While CI rolls the deploy out to US, even the PR's own claim waits (sc-12585)
+    state
+        .db()
+        .execute("UPDATE entries SET phase = 'deploying_production' WHERE id = ?1", rusqlite::params![holder])
+        .unwrap();
+    let (status, body) = apply(&tags["id"], "racks/us").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    state.db().execute("UPDATE entries SET phase = 'staging_qa' WHERE id = ?1", rusqlite::params![holder]).unwrap();
+
+    // Once released, the deploy goes ahead
     post(&state, &format!("/api/claims/{}/release", tags["id"]), json!({})).await;
     let (status, body) = deploy(json!(["us"])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
