@@ -51,6 +51,11 @@ fn quoted(text: &str) -> String {
     }
 }
 
+/// The settings' report command for one PR.
+fn report_command(config: &Config, pr: i64) -> String {
+    config.report_command.replace("{cli}", &config.cli).replace("{pr}", &pr.to_string())
+}
+
 /// An entry's step: a key that changes when the step does, and the notice's words.
 pub fn step(entry: &Entry, turn: bool, config: &Config) -> (String, String) {
     let pr = entry.pr_number;
@@ -74,8 +79,9 @@ pub fn step(entry: &Entry, turn: bool, config: &Config) -> (String, String) {
             let text = match (entry.phase.as_str(), config.step(&entry.phase).map(|(_, s)| s)) {
                 (pipeline::DEPLOY_FAILED, _) => format!("PR #{pr}'s deploy failed ({label}). It still holds {holds}."),
                 (_, Some(s)) if s.kind == StepKind::Report => format!(
-                    "PR #{pr} is live on {holds}: its {} is yours to run, then report it (`{} qa {pr} passed|failed`).",
-                    s.label, config.cli
+                    "PR #{pr} is live on {holds}: its {} is yours to run, then report it ({}).",
+                    s.label,
+                    report_command(config, pr)
                 ),
                 (_, Some(s)) if s.kind == StepKind::Approval => format!("PR #{pr} holds {holds}: {label}."),
                 _ => format!("PR #{pr}, on {holds}: {label}."),
@@ -340,6 +346,23 @@ mod tests {
     }
 
     /// A note or a job's name someone chose reaches another session as one short line.
+    /// The report notice names the client's own command, from the settings, never a subcommand the server guesses.
+    #[test]
+    fn the_report_notice_names_the_settings_command() {
+        let example = include_str!("../examples/deploy-queue.yaml");
+        let qa = entry(2, Section::Staging, "staging_qa");
+        let default = crate::config::Config::parse(example, std::path::Path::new("/tmp")).unwrap();
+        assert!(step(&qa, false, &default).1.ends_with("report it (`bin/deploy-queue qa 1002 passed|failed`)."));
+        let set =
+            format!("{example}\nreport_command: \"`{{cli}} qa-passed {{pr}}`, or `{{cli}} qa-failed {{pr}} WHY`\"\n");
+        let config = crate::config::Config::parse(&set, std::path::Path::new("/tmp")).unwrap();
+        assert_eq!(
+            step(&qa, false, &config).1,
+            "PR #1002 is live on staging: its Staging QA is yours to run, then report it \
+             (`bin/deploy-queue qa-passed 1002`, or `bin/deploy-queue qa-failed 1002 WHY`)."
+        );
+    }
+
     #[test]
     fn free_text_is_one_short_line() {
         assert_eq!(quoted("the PR\nwas\u{1b}[31m closed"), "the PR was [31m closed");
