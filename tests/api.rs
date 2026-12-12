@@ -1337,3 +1337,86 @@ async fn the_origin_is_compared_with_the_public_url_when_one_is_set() {
     let (status, _) = send_raw(&state, "/api/unpause", r#"{"actor":"Sam"}"#, &headers("http://10.0.0.5:8080")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+/// A claim for the holder's own PR (its Lambda image tags, say) applies through the holder's deploying mark, and the
+/// holder's deploy waits for it while it's in progress; a deploy started by mistake can be taken back (sc-12577).
+#[tokio::test]
+async fn the_holders_own_claim_applies_through_its_deploy_and_a_mistaken_deploy_can_be_taken_back() {
+    let state = app();
+    let holder = join(&state, 1).await;
+    post(&state, &format!("/api/entries/{holder}/take"), json!({})).await;
+    let other = claim(&state, &["racks/eu"], "b").await;
+    let (status, tags) = post(
+        &state,
+        "/api/claims",
+        json!({"components": ["racks/us"], "purpose": "PR #1's image tags", "person": "Alex", "agent": "a",
+               "host": "laptop", "pr": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{tags}");
+    assert_eq!(tags["pr"], 1);
+
+    // The deploy waits for the PR's own claim on US; EU alone (someone else's claim) doesn't
+    let deploy = |racks: Value| {
+        let state = state.clone();
+        async move { post(&state, &format!("/api/entries/{holder}/deploy"), json!({"racks": racks})).await }
+    };
+    let (status, body) = deploy(json!(["us", "eu"])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"],
+        format!(
+            "Claim {} (Alex's a: PR #1's image tags) is for PR #1 and covers racks/us: apply it and release the claim, \
+             then approve the deploy",
+            tags["id"]
+        )
+    );
+
+    // Started anyway (EU, then US once marked by mistake): the PR's own apply goes through, another's waits
+    assert_eq!(deploy(json!(["eu"])).await.0, StatusCode::OK);
+    let apply = |id: &Value, component: &str| {
+        let state = state.clone();
+        let uri = format!("/api/claims/{id}/apply");
+        let body = json!({ "component": component });
+        async move { post(&state, &uri, body).await }
+    };
+    assert_eq!(apply(&other["id"], "racks/eu").await.0, StatusCode::CONFLICT);
+
+    // Taken back: EU no longer counts as deploying, and the other claim applies
+    let (status, body) = post(&state, &format!("/api/entries/{holder}/deploy"), json!({"cancel": true})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deploy_racks"], json!([]));
+    assert_eq!(apply(&other["id"], "racks/eu").await.0, StatusCode::OK);
+
+    // The PR's own claim applies even while its deploy marks US
+    sqlite_mark(&state, holder, "us");
+    let (status, body) = apply(&tags["id"], "racks/us").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    post(&state, &format!("/api/claims/{}/applied", tags["id"]), json!({})).await;
+
+    // While CI rolls the deploy out to US, even the PR's own claim waits (sc-12585)
+    state
+        .db()
+        .execute("UPDATE entries SET phase = 'deploying_production' WHERE id = ?1", rusqlite::params![holder])
+        .unwrap();
+    let (status, body) = apply(&tags["id"], "racks/us").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    state.db().execute("UPDATE entries SET phase = 'staging_qa' WHERE id = ?1", rusqlite::params![holder]).unwrap();
+
+    // Once released, the deploy goes ahead
+    post(&state, &format!("/api/claims/{}/release", tags["id"]), json!({})).await;
+    let (status, body) = deploy(json!(["us"])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Marks `rack` as deploying for the entry, as a deploy started before the claim existed would have.
+fn sqlite_mark(state: &AppState, id: i64, rack: &str) {
+    state
+        .db()
+        .execute(
+            "UPDATE entries SET deploy_racks = ?1, deploy_at = ?2 WHERE id = ?3",
+            rusqlite::params![rack, deploy_queue::time::now(), id],
+        )
+        .unwrap();
+}

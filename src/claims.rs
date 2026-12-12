@@ -67,6 +67,10 @@ pub struct Claim {
     pub outcome_note: Option<String>,
     /// The last time a client for this claim was connected.
     pub last_seen_at: i64,
+    /// The pull request whose change it applies, when its session said: the staging holder's own claim applies
+    /// through that holder's deploying mark, and the holder's deploy waits for it (sc-12577).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<i64>,
     /// Who made it, when the server knew (`token laptop`, `person sam`, `session web-1@laptop`): only that client may
     /// change it, and a signed-in person may release it for them.
     pub client: Option<String>,
@@ -84,7 +88,7 @@ impl Claim {
 }
 
 const COLUMNS: &str = "id, components, purpose, person, agent, host, resume, state, status, status_at, applying, \
-                       applying_at, joined_at, held_at, finished_at, outcome, outcome_note, last_seen_at, client";
+                       applying_at, joined_at, held_at, finished_at, outcome, outcome_note, last_seen_at, client, pr";
 
 fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
     let components: String = r.get(1)?;
@@ -108,6 +112,7 @@ fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
         outcome_note: r.get(16)?,
         last_seen_at: r.get(17)?,
         client: r.get(18)?,
+        pr: r.get(19)?,
     })
 }
 
@@ -135,6 +140,11 @@ pub fn waiting(conn: &Connection) -> Result<Vec<Claim>> {
 
 pub fn done(conn: &Connection, limit: i64) -> Result<Vec<Claim>> {
     claims(conn, "WHERE state = 'done' ORDER BY finished_at DESC, id DESC LIMIT ?1", [limit])
+}
+
+/// The claims not done yet that apply a change for pull request `pr`.
+pub fn for_pr(conn: &Connection, pr: i64) -> Result<Vec<Claim>> {
+    claims(conn, "WHERE state != 'done' AND pr = ?1 ORDER BY id", [pr])
 }
 
 /// Held claims with an apply running.
@@ -172,6 +182,9 @@ pub struct NewClaim {
     pub host: String,
     #[serde(default)]
     pub resume: String,
+    /// The pull request whose change it applies (`--pr 1554`).
+    #[serde(default)]
+    pub pr: Option<i64>,
     /// Set by the server from the request's authentication, never from its body.
     #[serde(skip)]
     pub client: Option<String>,
@@ -234,10 +247,13 @@ impl NewClaim {
 /// otherwise waits.
 pub fn request(conn: &mut Connection, new: &NewClaim, now: i64) -> Result<Claim> {
     let components = new.components()?;
+    if new.pr.is_some_and(|n| n <= 0) {
+        return Err(QueueError::Invalid("pr is a pull request's number".into()));
+    }
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO claims (components, purpose, person, agent, host, resume, state, status, status_at, joined_at, \
-         last_seen_at, client) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', '', ?7, ?7, ?7, ?8)",
+         last_seen_at, client, pr) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', '', ?7, ?7, ?7, ?8, ?9)",
         params![
             components.join(" "),
             new.purpose.trim(),
@@ -246,7 +262,8 @@ pub fn request(conn: &mut Connection, new: &NewClaim, now: i64) -> Result<Claim>
             new.host.trim(),
             new.resume.trim(),
             now,
-            new.client
+            new.client,
+            new.pr
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -327,7 +344,10 @@ pub fn start_apply(conn: &mut Connection, id: i64, component: &str, now: i64) ->
     }
     if let (Some(region), Some(holder)) = (region(component), queue::staging(&tx)?) {
         let racks = queue::deploying_racks(&holder, now);
-        if racks.contains(&region) {
+        // The holder's own change (its Lambda image tags) applies through the mark its agent set while approving: the
+        // deploy needs it. Never while CI rolls the deploy out there (sc-12585).
+        let rolling = crate::pipeline::deploying_environments(&current(), &holder.phase).contains(&region.as_str());
+        if racks.contains(&region) && (rolling || claim.pr != Some(holder.pr_number)) {
             return Err(QueueError::Conflict(format!(
                 "{} is deploying to {}: apply {component} once that deploy is live",
                 holder.pr(),

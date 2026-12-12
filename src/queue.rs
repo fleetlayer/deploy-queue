@@ -236,7 +236,16 @@ PRAGMA user_version = 11;
 COMMIT;
 ";
 
-pub const LATEST_VERSION: i64 = 11;
+/// The pull request a claim applies a change for (sc-12577): the staging holder's own claim applies through its
+/// deploying mark, and the holder's deploy waits for it.
+const SCHEMA_V12: &str = "
+BEGIN;
+ALTER TABLE claims ADD COLUMN pr INTEGER;
+PRAGMA user_version = 12;
+COMMIT;
+";
+
+pub const LATEST_VERSION: i64 = 12;
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -275,6 +284,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 11 {
         conn.execute_batch(SCHEMA_V11)?;
+    }
+    if version < 12 {
+        conn.execute_batch(SCHEMA_V12)?;
     }
     Ok(())
 }
@@ -867,6 +879,21 @@ pub fn start_deploy(conn: &mut Connection, id: i64, racks: &[String], now: i64) 
             )));
         }
     }
+    // A claim for this pull request on one of those racks applies first (its Lambda image tags, say): the deploy needs
+    // it, and once the racks count as deploying it would be the only apply let through (sc-12577).
+    for claim in claims::for_pr(&tx, entry.pr_number)? {
+        let regions: BTreeSet<&str> = claim.components.iter().filter_map(|c| config.component_environment(c)).collect();
+        if regions.iter().any(|r| wanted.contains(r)) {
+            return Err(QueueError::Conflict(format!(
+                "Claim {} ({}: {}) is for {} and covers {}: apply it and release the claim, then approve the deploy",
+                claim.id,
+                claim.owner(),
+                claim.purpose,
+                entry.pr(),
+                claim.components_label()
+            )));
+        }
+    }
     // Racks it started approving within the hour still count
     let still = deploying_racks(&entry, now);
     wanted.extend(still.iter().map(String::as_str).filter(|rack| entry.deploy_racks.iter().any(|r| r == rack)));
@@ -878,6 +905,20 @@ pub fn start_deploy(conn: &mut Connection, id: i64, racks: &[String], now: i64) 
     let entry = get(&tx, id)?;
     tx.commit()?;
     Ok(entry)
+}
+
+/// The holder's agent started approving a deploy by mistake (`deploy --cancel`): its environments no longer count as
+/// deploying, so Terraform applies on them can go ahead. A deploy CI is running still counts, by its phase.
+pub fn cancel_deploy(conn: &mut Connection, id: i64, now: i64) -> Result<Entry> {
+    let entry = get(conn, id)?;
+    if entry.section != Section::Staging {
+        return Err(not_holder(&entry));
+    }
+    conn.execute(
+        "UPDATE entries SET deploy_racks = NULL, deploy_at = NULL, last_seen_at = ?1 WHERE id = ?2",
+        params![now, id],
+    )?;
+    get(conn, id)
 }
 
 /// Drops the environments where the holder's deploy is live (or failed) from those its agent started approving.

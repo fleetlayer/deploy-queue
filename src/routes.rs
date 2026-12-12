@@ -691,7 +691,11 @@ async fn api_resume(
 #[derive(Deserialize)]
 struct DeployBody {
     /// Environment ids from the settings: `staging`, `us`, `eu`
+    #[serde(default)]
     racks: Vec<String>,
+    /// Take back a deploy started by mistake: its environments no longer count as deploying (sc-12577).
+    #[serde(default)]
+    cancel: bool,
 }
 
 /// The holder's agent is about to show its person a deploy approval. Refused (409) while a claim's apply runs on one
@@ -702,6 +706,13 @@ async fn api_start_deploy(
     ip: ClientIp,
     Json(body): Json<DeployBody>,
 ) -> ApiResult<Json<Entry>> {
+    if body.cancel {
+        let entry = queue::cancel_deploy(&mut state.db(), id, now())?;
+        tracing::info!(pr = entry.pr_number, ip = %ip.0, "took back a deploy's approval");
+        record(&state, "deploy_cancel", &entry, None, &ip);
+        state.changed();
+        return Ok(Json(entry));
+    }
     let entry = queue::start_deploy(&mut state.db(), id, &body.racks, now())?;
     tracing::info!(pr = entry.pr_number, racks = %entry.deploy_racks.join(","), ip = %ip.0, "approving a deploy");
     record(&state, "deploy", &entry, None, &ip);

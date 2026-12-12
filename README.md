@@ -42,7 +42,10 @@ Deploy Queue is built on [Fleetlayer](https://fleetlayer.ai), and runs on its ow
 - **Claims.** A session claims the components it works on (`racks/us`, `dns`) before it plans or applies them. Claims
   on other components never wait; a claim that shares a component waits in line. A component can belong to an
   environment (`claims.components`): then an apply on it waits while the holder deploys there, and the holder's
-  approval of a deploy there waits while the apply runs.
+  approval of a deploy there waits while the apply runs. A claim made for a PR (`pr`), such as its Lambda image tags,
+  is that PR's own change. While the PR holds staging, the claim's applies go through the mark its agent sets while approving the deploy (never once CI is rolling the deploy out), and the
+  approval of a deploy to the claim's environments waits until the claim is released. A deploy started by mistake is
+  taken back with `cancel`, and applies there can then go ahead.
 - **Where changes came from.** Every request that changes the queue is kept for a year in the `changes` table, with
   the client's address and its token's name: `GET /api/changes?pr=1278`.
 - **Announcements** go to a Slack channel when one is set up: taking and releasing staging, a holder expiring, its
@@ -233,9 +236,9 @@ Who hears is up to the subscriptions on the Fleetlayer side; the webhook's `agen
 | `POST /api/entries/:id/move` | `to` (`top`, `up`, `down`, `bottom` or a position from 1), `actor` |
 | `POST /api/entries/:id/hold` | `actor`, optional `note` |
 | `POST /api/entries/:id/resume` | Optional `actor` |
-| `POST /api/entries/:id/deploy` | `racks`: the environments the holder is about to approve a deploy to; 409 while a claim's apply runs there |
+| `POST /api/entries/:id/deploy` | `racks`: the environments the holder is about to approve a deploy to; 409 while a claim's apply runs there, or while a claim for this PR covers one of them. `cancel: true` takes back a deploy started by mistake |
 | `GET /api/claims` | `held`, `waiting`, and the latest finished claims in `done` |
-| `POST /api/claims` | `components, purpose, person, agent, host, resume`: held now, or waiting in line |
+| `POST /api/claims` | `components, purpose, person, agent, host, resume`, optional `pr` (the PR whose change it applies): held now, or waiting in line |
 | `GET /api/claims/:id/watch` | `?until=held\|done&timeout=25`: keeps a claim alive; returns `claim`, `held`, `done`, `waiting_for` |
 | `POST /api/claims/:id/status` | `status` |
 | `POST /api/claims/:id/apply` | `component`: an apply starts; 409 while the holder deploys to its environment |
