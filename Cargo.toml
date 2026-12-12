@@ -9,7 +9,7 @@ description = "Branches take turns on a shared environment, with claims on share
 
 [dependencies]
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 rand = "0.10"
 regex = "1"
