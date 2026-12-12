@@ -31,7 +31,9 @@ const TOOLS: &[(&str, &str)] = &[
               queue's kind with {\"pr\": \"<number>\"} and keep it while you're in the queue: it keeps your entry alive."),
     ("wait", "Wait until it's the PR's turn (or it leaves the queue, is put on hold, or the queue is paused)."),
     ("take", "Take the environment, when it's the PR's turn."),
-    ("deploy", "Right before an approval: the environments the deploy is for (racks). Refused while a claim's apply runs there."),
+    ("deploy", "Right before an approval: the environments the deploy is for (racks). Refused while a claim's apply runs \
+                there, or while a claim for this PR covers them (apply it first). cancel: true takes back a deploy started \
+                by mistake, so applies there can go ahead."),
     ("status", "A note under the PR's phase (rebasing, fixing a flaky spec), and its new commit (sha) after a push."),
     ("qa", "The report step's result: passed or failed (with a note saying what failed)."),
     ("release", "Give the environment back: shipped, or backed_off with a note."),
@@ -56,7 +58,9 @@ fn schema(name: &str) -> Value {
             "resume": {"type": "string", "description": "The command that resumes this session"},
             "person": {"type": "string", "description": "Who you work for"}
         }),
-        "deploy" => json!({"pr": pr, "racks": {"type": "array", "items": {"type": "string"}}}),
+        "deploy" => {
+            json!({"pr": pr, "racks": {"type": "array", "items": {"type": "string"}}, "cancel": {"type": "boolean"}})
+        }
         "status" => json!({"pr": pr, "status": note, "sha": {"type": "string"}}),
         "qa" => json!({"pr": pr, "result": {"type": "string", "enum": ["passed", "failed"]}, "note": note,
                        "sha": {"type": "string"}}),
@@ -67,7 +71,7 @@ fn schema(name: &str) -> Value {
     let required: Vec<&str> = match name {
         "queue" | "pause" | "unpause" => vec![],
         "join" => vec!["pr_number", "pr_url", "pr_title", "branch", "sha", "summary"],
-        "deploy" => vec!["pr", "racks"],
+        "deploy" => vec!["pr"],
         "status" => vec!["pr", "status"],
         "qa" => vec!["pr", "result"],
         "release" => vec!["pr", "outcome"],
